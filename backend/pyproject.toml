@@ -26,3 +26,8 @@ include = ["app*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Third-party deprecation raised on import of fastapi.testclient (it uses httpx with
+# starlette.testclient). Not from our code; filtered by exact message prefix only.
+filterwarnings = [
+  "ignore:Using `httpx` with `starlette.testclient` is deprecated:starlette.exceptions.StarletteDeprecationWarning",
+]
