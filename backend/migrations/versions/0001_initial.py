@@ -61,6 +61,7 @@ def upgrade() -> None:
         sa.Column("size_bytes", sa.BigInteger(), nullable=False),
         sa.Column("sha256", sa.String(64), nullable=False),
         sa.Column("is_binary", sa.Boolean(), nullable=False),
+        sa.UniqueConstraint("snapshot_id", "path", name="uq_snapshot_files_snapshot_id_path"),
     )
     op.create_index("ix_snapshot_files_organization_id", "snapshot_files", ["organization_id"])
     op.create_index("ix_snapshot_files_snapshot_id", "snapshot_files", ["snapshot_id"])

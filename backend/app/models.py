@@ -2,7 +2,8 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
-    JSON, BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, func,
+    JSON, BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String,
+    UniqueConstraint, func,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -67,6 +68,9 @@ class Snapshot(_Common, Base):
 
 class SnapshotFile(_Common, Base):
     __tablename__ = "snapshot_files"
+    __table_args__ = (
+        UniqueConstraint("snapshot_id", "path", name="uq_snapshot_files_snapshot_id_path"),
+    )
 
     snapshot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("snapshots.id"), index=True)
     path: Mapped[str] = mapped_column(String(1024))

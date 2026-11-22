@@ -40,3 +40,38 @@ def test_snapshot_files_belong_to_snapshot(session):
 def test_privacy_mode_rejects_unknown_value(session):
     with pytest.raises(IntegrityError):
         _project(session, privacy_mode="bogus")
+
+
+def _snap(session, org, p, **kw):
+    vals = dict(organization_id=org.id, project_id=p.id, source_ref="main", status="ready",
+                stack={}, file_count=0, total_bytes=0)
+    vals.update(kw)
+    s = Snapshot(**vals)
+    session.add(s)
+    session.flush()
+    return s
+
+
+def test_duplicate_path_in_snapshot_rejected(session):
+    org, p = _project(session)
+    snap = _snap(session, org, p)
+    for _ in range(2):
+        session.add(SnapshotFile(organization_id=org.id, snapshot_id=snap.id, path="a.py",
+                                 size_bytes=1, sha256="0" * 64, is_binary=False))
+    with pytest.raises(IntegrityError):
+        session.flush()
+
+
+def test_source_type_rejects_unknown_value(session):
+    org = Organization(name="Acme")
+    session.add(org)
+    session.flush()
+    session.add(Project(organization_id=org.id, name="p", source_type="svn"))
+    with pytest.raises(IntegrityError):
+        session.flush()
+
+
+def test_snapshot_status_rejects_unknown_value(session):
+    org, p = _project(session)
+    with pytest.raises(IntegrityError):
+        _snap(session, org, p, status="pending")
