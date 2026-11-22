@@ -3,6 +3,7 @@ from sqlalchemy import create_engine
 
 from app.config import get_settings
 from app.db import Base
+import app.models  # noqa: F401
 
 target_metadata = Base.metadata
 
