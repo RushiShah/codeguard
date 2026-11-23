@@ -451,9 +451,10 @@ def test_types_shapes():
         "status", "exit_code", "stdout", "duration_ms",
     ]
     assert [x.name for x in dataclasses.fields(ContainerSpec)] == [
-        "image", "args", "src_dir", "rules_dir", "mask_files",
+        "image", "args", "src_dir", "rules_dir", "mask_files", "env",
     ]
     assert ContainerSpec(image="i", args=[], src_dir=Path("."), rules_dir=None).mask_files == []
+    assert ContainerSpec(image="i", args=[], src_dir=Path("."), rules_dir=None).env == {}
 
 
 # --- mask mounts (empty file over e.g. /src/.gitleaksignore) ------------------------------
@@ -542,3 +543,70 @@ def test_bad_mask_path_rejected_before_spawn(tmp_path, bad):
     with pytest.raises(ValueError):
         run_container(_masked(tmp_path, [bad]), make_settings(), popen=fake)
     assert fake.calls == []
+
+
+# --- environment variables (-e KEY=VALUE, e.g. HOME=/tmp for semgrep) ------------------------
+
+
+def _with_env(tmp_path, env, masks=()):
+    return dataclasses.replace(spec(tmp_path), env=dict(env), mask_files=list(masks))
+
+
+def test_env_passed_after_mounts_before_image(tmp_path):
+    fake = FakePopen(code=0)
+    run_container(
+        _with_env(tmp_path, {"HOME": "/tmp", "SEMGREP_X": "a b=c"}, masks=[".x"]),
+        make_settings(),
+        popen=fake,
+    )
+    argv = fake.run_argv
+    i = argv.index("example/tool:1.0")
+    assert argv[i - 4 : i] == ["-e", "HOME=/tmp", "-e", "SEMGREP_X=a b=c"]
+    assert argv[i - 5].endswith(",target=/src/.x,readonly")
+    assert argv[i + 1 :] == ["--json", "/src"]
+    # Hardening prefix untouched.
+    assert argv[5:24] == [
+        "--network", "none", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "1g",
+        "--cpus", "1.0", "--user", "65534:65534", "--pull", "never",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
+    ]
+
+
+def test_no_env_adds_no_flag(tmp_path):
+    fake = FakePopen(code=0)
+    run_container(spec(tmp_path), make_settings(), popen=fake)
+    assert "-e" not in fake.run_argv
+    assert "--env" not in fake.run_argv
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "", "A=B", "1A", "A B", "A-B", "A" + chr(0), "A" + chr(10), "A" + chr(13),
+        "-e", None, 5,
+    ],
+)
+def test_bad_env_key_rejected_before_spawn(tmp_path, key):
+    fake = FakePopen(code=0)
+    with pytest.raises(ValueError):
+        run_container(_with_env(tmp_path, {key: "v"}), make_settings(), popen=fake)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    "value", ["a" + chr(0) + "b", "a" + chr(10) + "b", "a" + chr(13) + "b", None, 5]
+)
+def test_bad_env_value_rejected_before_spawn(tmp_path, value):
+    fake = FakePopen(code=0)
+    with pytest.raises(ValueError):
+        run_container(_with_env(tmp_path, {"HOME": value}), make_settings(), popen=fake)
+    assert fake.calls == []
+
+
+def test_empty_env_value_allowed(tmp_path):
+    fake = FakePopen(code=0)
+    run_container(_with_env(tmp_path, {"EMPTY": ""}), make_settings(), popen=fake)
+    argv = fake.run_argv
+    i = argv.index("example/tool:1.0")
+    assert argv[i - 2 : i] == ["-e", "EMPTY="]

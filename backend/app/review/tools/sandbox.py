@@ -4,12 +4,14 @@ Containers get no network, a read-only root, no capabilities, no privilege escal
 pid/memory/cpu limits, an unprivileged user, a small noexec tmpfs, and read-only bind
 mounts of the snapshot (``/src``) and rules (``/rules``). Images are never pulled.
 Masked snapshot files are hidden behind a read-only bind mount of an empty file.
+Validated environment variables (``ContainerSpec.env``) are passed with ``-e``.
 
 stderr is never captured (DEVNULL): docker-level failures are classified by exit code
 alone (125/126/127), so tool or daemon messages can never reach results or logs.
 """
 
 import logging
+import re
 import subprocess
 import threading
 import time
@@ -31,6 +33,9 @@ _DOCKER_UNAVAILABLE_CODES = frozenset({125, 126, 127})
 # Characters that would break or inject into the --mount CSV value.
 _BAD_MOUNT_CHARS = (",", '"', "\n", "\r", "\x00")
 _BS = chr(92)
+# Environment variable names: a conservative identifier (so never "=" or a leading "-").
+_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_BAD_ENV_CHARS = ("\x00", "\n", "\r")
 # backend/ (this file is backend/app/review/tools/sandbox.py).
 _BACKEND_DIR = Path(__file__).resolve().parents[3]
 
@@ -55,6 +60,18 @@ def _mask_target(raw: object) -> str:
     return f"/src/{raw}"
 
 
+def _env_flags(env: dict[str, str]) -> list[str]:
+    """``-e KEY=VALUE`` pairs; ValueError for an unsafe name or value."""
+    flags: list[str] = []
+    for key, value in env.items():
+        if not isinstance(key, str) or not _ENV_KEY.fullmatch(key):
+            raise ValueError(f"invalid environment variable name: {key!r}")
+        if not isinstance(value, str) or any(c in value for c in _BAD_ENV_CHARS):
+            raise ValueError(f"invalid value for environment variable {key}")
+        flags += ["-e", f"{key}={value}"]
+    return flags
+
+
 def _empty_file(settings: Settings) -> Path:
     """The zero-byte file mounted over masked paths: ``<rules_dir>/empty``.
 
@@ -75,6 +92,7 @@ def _argv(spec: ContainerSpec, settings: Settings, name: str) -> list[str]:
         empty = _empty_file(settings)
         for target in targets:
             mounts += ["--mount", _mount(empty, target)]
+    env = _env_flags(spec.env)
     return [
         settings.docker_bin, "run", "--rm", "--name", name,
         "--network", "none",
@@ -88,6 +106,7 @@ def _argv(spec: ContainerSpec, settings: Settings, name: str) -> list[str]:
         "--pull", "never",
         "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
         *mounts,
+        *env,
         spec.image, *spec.args,
     ]
 

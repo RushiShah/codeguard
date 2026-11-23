@@ -37,7 +37,8 @@ class ContainerSpec:
     ``src_dir`` is mounted read-only at ``/src``; ``rules_dir`` (when set) read-only at
     ``/rules``. ``args`` is everything after the image name. Each ``mask_files`` entry
     (a path relative to ``/src``) is hidden by a read-only bind mount of an empty file
-    over ``/src/<path>``; the path must exist in ``src_dir``.
+    over ``/src/<path>``; the path must exist in ``src_dir``. ``env`` entries are passed
+    as ``-e KEY=VALUE`` (e.g. a writable ``HOME`` on the tmpfs).
     """
 
     image: str
@@ -45,6 +46,7 @@ class ContainerSpec:
     src_dir: Path
     rules_dir: Path | None
     mask_files: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

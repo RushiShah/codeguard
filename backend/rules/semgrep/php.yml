@@ -1,0 +1,105 @@
+rules:
+  - id: codeguard.php.eval
+    message: eval() is called on a value that is not a string literal.
+    severity: ERROR
+    languages: [php]
+    patterns:
+      - pattern: eval($CODE)
+      - pattern-not: eval("...")
+    metadata:
+      severity: high
+      confidence: medium
+      category: code-injection
+      why: >-
+        eval runs its argument as PHP code; any attacker-influenced part gives remote
+        code execution on the server.
+      fix: Remove eval and replace it with explicit logic or an allow-list of actions.
+
+  - id: codeguard.php.unserialize-user-input
+    message: unserialize() is called on request data ($_GET/$_POST/$_REQUEST/$_COOKIE).
+    severity: ERROR
+    languages: [php]
+    patterns:
+      - pattern: unserialize($DATA, ...)
+      - metavariable-pattern:
+          metavariable: $DATA
+          pattern-either:
+            - pattern: <... $_GET ...>
+            - pattern: <... $_POST ...>
+            - pattern: <... $_REQUEST ...>
+            - pattern: <... $_COOKIE ...>
+    metadata:
+      severity: critical
+      confidence: high
+      category: insecure-deserialization
+      why: >-
+        unserialize on request data lets an attacker create arbitrary objects, which
+        triggers magic methods (__wakeup, __destruct) and can lead to code execution.
+      fix: >-
+        Use json_decode for client data, or pass ['allowed_classes' => false] and
+        validate the result.
+
+  - id: codeguard.php.sql-concat-superglobal
+    message: A SQL query is built directly from request data ($_GET/$_POST/$_REQUEST/$_COOKIE).
+    severity: ERROR
+    languages: [php]
+    patterns:
+      - pattern-either:
+          - pattern: mysqli_query($CONN, $SQL, ...)
+          - pattern: mysql_query($SQL, ...)
+          - pattern: pg_query($CONN, $SQL, ...)
+          - pattern: $DB->query($SQL, ...)
+          - pattern: $DB->exec($SQL, ...)
+          - pattern: $DB->prepare($SQL, ...)
+      - metavariable-pattern:
+          metavariable: $SQL
+          patterns:
+            - pattern-either:
+                - pattern: $_GET
+                - pattern: $_POST
+                - pattern: $_REQUEST
+                - pattern: $_COOKIE
+            - pattern-not-inside: intval(...)
+            - pattern-not-inside: (int) $X
+    metadata:
+      severity: critical
+      confidence: high
+      category: sql-injection
+      why: >-
+        Request values concatenated into SQL are interpreted as SQL, so a crafted
+        parameter can read or modify any data the connection can reach.
+      fix: >-
+        Use prepared statements with bound parameters (PDO::prepare + execute([...]) or
+        mysqli_stmt_bind_param) and keep the SQL text constant.
+
+  - id: codeguard.php.shell-exec-superglobal
+    message: A shell command is built from request data ($_GET/$_POST/$_REQUEST/$_COOKIE).
+    severity: ERROR
+    languages: [php]
+    patterns:
+      - pattern-either:
+          - pattern: shell_exec($CMD, ...)
+          - pattern: exec($CMD, ...)
+          - pattern: system($CMD, ...)
+          - pattern: passthru($CMD, ...)
+          - pattern: popen($CMD, ...)
+          - pattern: proc_open($CMD, ...)
+      - metavariable-pattern:
+          metavariable: $CMD
+          patterns:
+            - pattern-either:
+                - pattern: $_GET
+                - pattern: $_POST
+                - pattern: $_REQUEST
+                - pattern: $_COOKIE
+            - pattern-not-inside: escapeshellarg(...)
+    metadata:
+      severity: critical
+      confidence: high
+      category: command-injection
+      why: >-
+        Request values in a shell command let an attacker append their own commands
+        (; | && $()) and run them on the server.
+      fix: >-
+        Avoid the shell; if a command is unavoidable, use a fixed command with
+        escapeshellarg() on each validated argument.
