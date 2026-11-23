@@ -62,3 +62,16 @@ def test_accepted_by_safe_path_is_accepted_by_store(name, tmp_path):
     sid = uuid4()
     store.put(sid, norm, b"x")  # must not raise ValueError
     assert store.get(sid, norm) == b"x"
+
+
+SUP = [chr(0xB9), chr(0xB2), chr(0xB3)]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["COM0", "lpt0", "COM0.txt", "CONIN$", "conout$", "a/CONIN$.log"]
+    + [p + s for p in ("COM", "LPT", "com", "lpt") for s in SUP]
+    + ["COM" + SUP[0] + ".txt", "a/LPT" + SUP[2]],
+)
+def test_more_reserved_names(name):
+    assert safe_path(name) is None

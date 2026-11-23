@@ -1,6 +1,7 @@
 import io
 import stat
 import struct
+import unicodedata
 import zipfile
 import zlib
 
@@ -37,18 +38,55 @@ def _show(name: str) -> str:
     return r if len(r) <= _NAME_REPR_MAX else r[:_NAME_REPR_MAX] + "..."
 
 
+_SIG_ZIP64_LOC = bytes([0x50, 0x4B, 6, 7])
+_SIG_CDIR = bytes([0x50, 0x4B, 1, 2])
+_ZIP64_EOCD_LEN = 56
+_ZIP64_LOC_LEN = 20
+_CDIR_FIXED = 46
+
+
 def _precheck_entry_count(archive: bytes, max_entries: int) -> None:
-    """Reject on the EOCD-declared entry count before zipfile parses the directory."""
-    pos = archive.rfind(_SIG_EOCD, max(0, len(archive) - _EOCD_LEN - _MAX_COMMENT))
-    if pos < 0 or pos + _EOCD_LEN > len(archive):
+    """Bound the entry count before zipfile parses the central directory.
+
+    zipfile ignores the declared count and loops on the directory size, so the
+    declared count is only a cheap first gate; we also walk the directory records
+    ourselves with the same offset arithmetic zipfile uses.
+    """
+    n = len(archive)
+    pos = archive.rfind(_SIG_EOCD, max(0, n - _EOCD_LEN - _MAX_COMMENT))
+    if pos < 0 or pos + _EOCD_LEN > n:
         raise InvalidArchive("end of central directory record not found")
     total = struct.unpack_from("<H", archive, pos + 10)[0]
-    if total == 0xFFFF:
-        z64 = archive.rfind(_SIG_ZIP64_EOCD, 0, pos)
-        if z64 >= 0 and z64 + 56 <= len(archive):
-            total = struct.unpack_from("<Q", archive, z64 + 32)[0]
+    size_cd, offset_cd = struct.unpack_from("<II", archive, pos + 12)
+    shift = 0
+    if total == 0xFFFF or size_cd == 0xFFFFFFFF or offset_cd == 0xFFFFFFFF:
+        loc = pos - _ZIP64_LOC_LEN
+        z64 = loc - _ZIP64_EOCD_LEN
+        if z64 >= 0 and archive[loc : loc + 4] == _SIG_ZIP64_LOC and archive[z64 : z64 + 4] == _SIG_ZIP64_EOCD:
+            total, size_cd, offset_cd = struct.unpack_from("<QQQ", archive, z64 + 32)
+            shift = _ZIP64_EOCD_LEN + _ZIP64_LOC_LEN
     if total > max_entries:
         raise ZipTooManyEntries(f"archive declares {total} entries (limit {max_entries})")
+
+    # Same arithmetic as zipfile._RealGetContents (handles prepended data).
+    start = pos - shift - size_cd
+    if start < 0 or offset_cd > start:
+        raise InvalidArchive("central directory out of range")
+    end = start + size_cd
+    if end > n:
+        raise InvalidArchive("central directory out of range")
+    p = start
+    count = 0
+    while p < end:
+        if p + _CDIR_FIXED > end or archive[p : p + 4] != _SIG_CDIR:
+            raise InvalidArchive("malformed central directory")
+        name_len, extra_len, comment_len = struct.unpack_from("<HHH", archive, p + 28)
+        p += _CDIR_FIXED + name_len + extra_len + comment_len
+        if p > end:
+            raise InvalidArchive("central directory record overruns directory")
+        count += 1
+        if count > max_entries:
+            raise ZipTooManyEntries(f"archive has more than {max_entries} entries")
 
 
 def read_zip(archive: bytes, max_bytes: int, max_entries: int) -> list[RawFile]:
@@ -82,7 +120,7 @@ def _read(zf: zipfile.ZipFile, max_bytes: int, max_entries: int) -> list[RawFile
             raise UnsafeArchive(f"symlink entry not allowed: {_show(info.filename)}")
         if info.flag_bits & 0x1:
             raise InvalidArchive(f"encrypted entry not supported: {_show(info.filename)}")
-        key = path.casefold()
+        key = unicodedata.normalize("NFC", path).casefold()
         parts = key.split("/")
         dir_keys.update("/".join(parts[:i]) for i in range(1, len(parts) if not is_dir else len(parts) + 1))
         if not is_dir:

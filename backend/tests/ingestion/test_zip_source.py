@@ -250,3 +250,94 @@ def test_corrupt_data_raises_invalid_archive():
     data[40] ^= 0xFF
     with pytest.raises(InvalidArchive):
         read_zip(bytes(data), BIG, 10)
+
+
+def test_nfc_nfd_names_collide():
+    nfc = chr(0xE9) + ".py"
+    nfd = "e" + chr(0x301) + ".py"
+    assert nfc != nfd
+    with pytest.raises(UnsafeArchive):
+        read_zip(zip_with_names([nfc, nfd]), BIG, 10)
+
+
+def lie_about_count(data, declared):
+    """Overwrite the classic EOCD entry counts (this-disk and total)."""
+    pos = data.rfind(bytes([0x50, 0x4B, 5, 6]))
+    out = bytearray(data)
+    struct.pack_into("<HH", out, pos + 8, declared, declared)
+    return bytes(out)
+
+
+def many_stored(n):
+    return make_zip([(f"f{i}.py", b"x") for i in range(n)], compression=zipfile.ZIP_STORED)
+
+
+def to_zip64(base, declared):
+    body, eocd = base[:-22], base[-22:]
+    cd_size, cd_off = struct.unpack("<II", eocd[12:20])
+    z64 = struct.pack("<4sQHHIIQQQQ", bytes([0x50, 0x4B, 6, 6]), 44, 45, 45, 0, 0,
+                      declared, declared, cd_size, cd_off)
+    loc = struct.pack("<4sIQI", bytes([0x50, 0x4B, 6, 7]), 0, len(body), 1)
+    end = struct.pack("<4sHHHHIIH", bytes([0x50, 0x4B, 5, 6]), 0, 0, 0xFFFF, 0xFFFF, cd_size, cd_off, 0)
+    return body + z64 + loc + end
+
+
+def test_lying_declared_count_over_real_entries_rejected_without_parsing(monkeypatch):
+    data = lie_about_count(many_stored(200), 1)
+    _no_parse(monkeypatch)
+    with pytest.raises(ZipTooManyEntries):
+        read_zip(data, BIG, 50)
+
+
+def test_lying_declared_count_under_limit_still_reads():
+    data = lie_about_count(many_stored(5), 1)
+    assert len(read_zip(data, BIG, 50)) == 5
+
+
+def test_zip64_lying_declared_count_rejected_without_parsing(monkeypatch):
+    data = to_zip64(many_stored(200), 1)
+    _no_parse(monkeypatch)
+    with pytest.raises(ZipTooManyEntries):
+        read_zip(data, BIG, 50)
+
+
+def test_zip64_real_count_under_limit_reads():
+    assert len(read_zip(to_zip64(many_stored(5), 5), BIG, 50)) == 5
+
+
+def test_truncated_central_directory_raises_invalid_archive(monkeypatch):
+    base = many_stored(5)
+    eocd = base[-22:]
+    cd_size, cd_off = struct.unpack("<II", eocd[12:20])
+    data = base[: cd_off + cd_size - 10] + eocd
+    _no_parse(monkeypatch)
+    with pytest.raises(InvalidArchive):
+        read_zip(data, BIG, 50)
+
+
+def test_bad_signature_mid_walk_raises_invalid_archive():
+    base = bytearray(many_stored(5))
+    cd_off = struct.unpack("<I", bytes(base[-22:])[16:20])[0]
+    second = base.index(bytes([0x50, 0x4B, 1, 2]), cd_off + 4)
+    base[second] = 0x58
+    with pytest.raises(InvalidArchive):
+        read_zip(bytes(base), BIG, 50)
+
+
+def test_cd_range_out_of_bounds_raises_invalid_archive():
+    base = bytearray(many_stored(2))
+    struct.pack_into("<I", base, len(base) - 22 + 16, 10**8)  # cd offset far past the end
+    with pytest.raises(InvalidArchive):
+        read_zip(bytes(base), BIG, 50)
+
+
+def test_prepended_stub_archive_still_reads():
+    data = b"#!/bin/sh stub " * 20 + make_zip([("a.py", b"1"), ("b.py", b"2")])
+    assert sorted(f.path for f in read_zip(data, BIG, 10)) == ["a.py", "b.py"]
+
+
+def test_prepended_stub_with_lying_count_rejected_without_parsing(monkeypatch):
+    data = b"S" * 300 + lie_about_count(many_stored(200), 1)
+    _no_parse(monkeypatch)
+    with pytest.raises(ZipTooManyEntries):
+        read_zip(data, BIG, 50)

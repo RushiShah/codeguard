@@ -6,7 +6,9 @@ _BACKSLASH = chr(92)
 _DRIVE = re.compile(r"^[A-Za-z]:")
 _FORBIDDEN_CHARS = frozenset(':<>"|?*')  # illegal in Windows file names
 _RESERVED = {"CON", "PRN", "AUX", "NUL"}
-_RESERVED |= {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+_RESERVED |= {f"COM{i}" for i in range(0, 10)} | {f"LPT{i}" for i in range(0, 10)}
+_RESERVED |= {"CONIN$", "CONOUT$"}
+_RESERVED |= {f"{d}{chr(c)}" for d in ("COM", "LPT") for c in (0xB9, 0xB2, 0xB3)}
 
 
 def _bad_segment(seg: str) -> bool:
