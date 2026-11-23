@@ -341,3 +341,78 @@ def test_prepended_stub_with_lying_count_rejected_without_parsing(monkeypatch):
     _no_parse(monkeypatch)
     with pytest.raises(ZipTooManyEntries):
         read_zip(data, BIG, 50)
+
+
+def cdrec(name, comment_len=0):
+    nb = name.encode()
+    return struct.pack("<4sHHHHHHIIIHHHHHII", bytes([0x50, 0x4B, 1, 2]), 20, 20, 0, 0, 0, 0, 0, 0, 0,
+                       len(nb), 0, comment_len, 0, 0, 0, 0) + nb
+
+
+def poc_hidden_zip64(n):
+    """n real directory records; classic EOCD describes only the last one, whose
+    comment is a zip64 EOCD record + locator that zipfile honors without sentinels."""
+    huge = b"".join(cdrec(f"f{i}.py") for i in range(n))
+    last_len = 46 + len("r.py")
+    z64 = struct.pack("<4sQHHIIQQQQ", bytes([0x50, 0x4B, 6, 6]), 44, 45, 45, 0, 0,
+                      1, 1, len(huge) + last_len, 0)
+    loc = struct.pack("<4sIQI", bytes([0x50, 0x4B, 6, 7]), 0, len(huge) + last_len, 1)
+    last = cdrec("r.py", comment_len=76) + z64 + loc
+    eocd = struct.pack("<4sHHHHIIH", bytes([0x50, 0x4B, 5, 6]), 0, 0, 1, 1, len(last), len(huge), 0)
+    return huge + last + eocd
+
+
+def test_hidden_zip64_without_sentinels_rejected_without_parsing(monkeypatch):
+    data = poc_hidden_zip64(200)
+    _no_parse(monkeypatch)
+    with pytest.raises(ZipTooManyEntries):
+        read_zip(data, BIG, 50)
+
+
+def to_zip64_real_classic(base):
+    """zip64-form archive whose classic fields hold real values (no sentinels)."""
+    body, eocd = base[:-22], base[-22:]
+    n, cd_size, cd_off = struct.unpack("<H", eocd[10:12])[0], *struct.unpack("<II", eocd[12:20])
+    z64 = struct.pack("<4sQHHIIQQQQ", bytes([0x50, 0x4B, 6, 6]), 44, 45, 45, 0, 0, n, n, cd_size, cd_off)
+    loc = struct.pack("<4sIQI", bytes([0x50, 0x4B, 6, 7]), 0, len(body), 1)
+    end = struct.pack("<4sHHHHIIH", bytes([0x50, 0x4B, 5, 6]), 0, 0, n, n, cd_size, cd_off, 0)
+    return body + z64 + loc + end
+
+
+def test_zip64_form_with_real_classic_values_reads():
+    out = read_zip(to_zip64_real_classic(many_stored(3)), BIG, 50)
+    assert len(out) == 3
+
+
+def _with_comment(data, comment):
+    return data[:-2] + struct.pack("<H", len(comment)) + comment
+
+
+def _differential_cases():
+    sig = bytes([0x50, 0x4B, 5, 6])
+    return {
+        "classic": many_stored(4),
+        "classic_comment": _with_comment(many_stored(4), b"hello"),
+        "zip64_sentinel": to_zip64(many_stored(4), 4),
+        "zip64_real_classic": to_zip64_real_classic(many_stored(4)),
+        "stub_classic": b"STUB" * 50 + many_stored(4),
+        "stub_zip64": b"STUB" * 50 + to_zip64(many_stored(4), 4),
+        "eocd_like_bytes_in_data": make_zip([("a.bin", sig + b"x" * 30), ("b.py", b"1")],
+                                            compression=zipfile.ZIP_STORED),
+        "hidden_zip64": poc_hidden_zip64(60),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_differential_cases()))
+def test_walk_matches_zipfile_central_directory_location(case):
+    # Differential test: our walk must see exactly the bytes zipfile will parse.
+    # Uses zipfile's private _EndRecData / start_dir on purpose; it must pass on any
+    # Python upgrade because zip_source mirrors CPython 3.13's zipfile arithmetic.
+    from app.ingestion.zip_source import _locate_central_directory
+
+    data = _differential_cases()[case]
+    start, size, _total = _locate_central_directory(data)
+    zf = zipfile.ZipFile(io.BytesIO(data))
+    endrec = zipfile._EndRecData(io.BytesIO(data))
+    assert start == zf.start_dir
+    assert size == endrec[zipfile._ECD_SIZE]

@@ -26,6 +26,8 @@ __all__ = [
 ]
 
 
+# The walk below mirrors CPython 3.13's zipfile; the differential test must pass on any
+# Python upgrade.
 _SIG_EOCD = bytes([0x50, 0x4B, 5, 6])
 _SIG_ZIP64_EOCD = bytes([0x50, 0x4B, 6, 6])
 _EOCD_LEN = 22
@@ -45,35 +47,58 @@ _ZIP64_LOC_LEN = 20
 _CDIR_FIXED = 46
 
 
-def _precheck_entry_count(archive: bytes, max_entries: int) -> None:
-    """Bound the entry count before zipfile parses the central directory.
+def _locate_central_directory(archive: bytes) -> tuple[int, int, int]:
+    """Return (start, size, declared_total) exactly as CPython 3.13's zipfile computes them.
 
-    zipfile ignores the declared count and loops on the directory size, so the
-    declared count is only a cheap first gate; we also walk the directory records
-    ourselves with the same offset arithmetic zipfile uses.
+    Mirrors zipfile._EndRecData, _EndRecData64 and ZipFile._RealGetContents. The zip64
+    pair (locator at EOCD-20, record at EOCD-76) is honored whenever both signatures are
+    present, whatever the classic fields hold. BytesIO clamps negative seeks to 0, so
+    the reads below clamp the same way.
     """
     n = len(archive)
-    pos = archive.rfind(_SIG_EOCD, max(0, n - _EOCD_LEN - _MAX_COMMENT))
-    if pos < 0 or pos + _EOCD_LEN > n:
-        raise InvalidArchive("end of central directory record not found")
+    tail = archive[n - _EOCD_LEN :] if n >= _EOCD_LEN else b""
+    if len(tail) == _EOCD_LEN and tail[:4] == _SIG_EOCD and tail[-2:] == bytes(2):
+        pos = n - _EOCD_LEN
+    else:
+        window = max(n - _MAX_COMMENT - _EOCD_LEN, 0)
+        found = archive.rfind(_SIG_EOCD, window)
+        if found < 0 or found + _EOCD_LEN > n:
+            raise InvalidArchive("end of central directory record not found")
+        pos = found
     total = struct.unpack_from("<H", archive, pos + 10)[0]
     size_cd, offset_cd = struct.unpack_from("<II", archive, pos + 12)
     shift = 0
-    if total == 0xFFFF or size_cd == 0xFFFFFFFF or offset_cd == 0xFFFFFFFF:
-        loc = pos - _ZIP64_LOC_LEN
-        z64 = loc - _ZIP64_EOCD_LEN
-        if z64 >= 0 and archive[loc : loc + 4] == _SIG_ZIP64_LOC and archive[z64 : z64 + 4] == _SIG_ZIP64_EOCD:
-            total, size_cd, offset_cd = struct.unpack_from("<QQQ", archive, z64 + 32)
+
+    loc_at = max(pos - _ZIP64_LOC_LEN, 0)
+    loc = archive[loc_at : loc_at + _ZIP64_LOC_LEN]
+    if len(loc) == _ZIP64_LOC_LEN and loc[:4] == _SIG_ZIP64_LOC:
+        _sig, diskno, _reloff, disks = struct.unpack("<4sIQI", loc)
+        if diskno != 0 or disks > 1:
+            raise InvalidArchive("multi-disk archives are not supported")
+        z64_at = max(pos - _ZIP64_LOC_LEN - _ZIP64_EOCD_LEN, 0)
+        rec = archive[z64_at : z64_at + _ZIP64_EOCD_LEN]
+        if len(rec) == _ZIP64_EOCD_LEN and rec[:4] == _SIG_ZIP64_EOCD:
+            total, size_cd, offset_cd = struct.unpack_from("<QQQ", rec, 32)
             shift = _ZIP64_EOCD_LEN + _ZIP64_LOC_LEN
+
+    start = offset_cd + (pos - size_cd - offset_cd - shift)  # offset_cd + concat
+    if start < 0:
+        raise InvalidArchive("bad offset for central directory")
+    return start, size_cd, total
+
+
+def _precheck_entry_count(archive: bytes, max_entries: int) -> None:
+    """Bound the entry count before zipfile parses the central directory.
+
+    zipfile ignores the declared count and loops on the directory size, so the declared
+    count is only a cheap first gate; we also walk the records ourselves over the exact
+    byte range zipfile will parse.
+    """
+    start, size_cd, total = _locate_central_directory(archive)
     if total > max_entries:
         raise ZipTooManyEntries(f"archive declares {total} entries (limit {max_entries})")
-
-    # Same arithmetic as zipfile._RealGetContents (handles prepended data).
-    start = pos - shift - size_cd
-    if start < 0 or offset_cd > start:
-        raise InvalidArchive("central directory out of range")
     end = start + size_cd
-    if end > n:
+    if end > len(archive):
         raise InvalidArchive("central directory out of range")
     p = start
     count = 0
