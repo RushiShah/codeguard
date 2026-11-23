@@ -1,0 +1,162 @@
+import io
+import struct
+import zipfile
+
+import pytest
+
+from app.ingestion.zip_source import (
+    InvalidArchive,
+    IngestError,
+    RawFile,
+    UnsafeArchive,
+    ZipTooLarge,
+    ZipTooManyEntries,
+    read_zip,
+)
+
+BIG = 10**8
+
+
+def make_zip(entries, compression=zipfile.ZIP_DEFLATED):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression) as z:
+        for name, data in entries:
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+def read(entries, **kw):
+    return read_zip(make_zip(entries), kw.get("max_bytes", BIG), kw.get("max_entries", 1000))
+
+
+def test_hierarchy():
+    assert issubclass(ZipTooLarge, IngestError)
+    assert issubclass(UnsafeArchive, IngestError)
+    assert issubclass(InvalidArchive, IngestError)
+    assert issubclass(ZipTooManyEntries, IngestError)
+
+
+def test_reads_files():
+    out = read([("a.py", b"x=1"), ("d/b.py", b"y=2")])
+    assert sorted((f.path, f.data) for f in out) == [("a.py", b"x=1"), ("d/b.py", b"y=2")]
+    assert isinstance(out[0], RawFile)
+
+
+def test_strips_single_root_folder():
+    out = read([("proj/a.py", b"1"), ("proj/sub/b.py", b"2")])
+    assert sorted(f.path for f in out) == ["a.py", "sub/b.py"]
+
+
+def test_not_stripped_with_two_top_level_items():
+    out = read([("proj/a.py", b"1"), ("README.md", b"2")])
+    assert sorted(f.path for f in out) == ["README.md", "proj/a.py"]
+
+
+def test_directory_entries_omitted():
+    out = read([("proj/", b""), ("proj/a.py", b"1")])
+    assert [f.path for f in out] == ["a.py"]
+
+
+@pytest.mark.parametrize("name", ["../x", "a/../../x", "/etc/x", chr(92) + "x", "..%sx" % chr(92), "C:%sx" % chr(92), "a/../x"])
+def test_rejects_unsafe_names(name):
+    with pytest.raises(UnsafeArchive):
+        read([(name, b"x")])
+
+
+def test_rejects_symlink_entry():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        zi = zipfile.ZipInfo("link")
+        zi.create_system = 3
+        zi.external_attr = (0o120777 << 16)
+        z.writestr(zi, "/etc/passwd")
+    with pytest.raises(UnsafeArchive):
+        read_zip(buf.getvalue(), BIG, 10)
+
+
+def test_rejects_duplicate_normalized_paths():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("a.py", "1")
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            z.writestr("a.py", "2")
+    with pytest.raises(UnsafeArchive):
+        read_zip(buf.getvalue(), BIG, 10)
+
+
+def test_rejects_duplicate_after_normalization():
+    with pytest.warns(UserWarning):
+        data = make_zip([("a/b.py", b"1"), ("a/b.py", b"2")])
+    with pytest.raises(UnsafeArchive):
+        read_zip(data, BIG, 10)
+
+
+def test_rejects_too_many_entries():
+    with pytest.raises(ZipTooManyEntries):
+        read([(f"f{i}.py", b"x") for i in range(5)], max_entries=4)
+
+
+def test_rejects_declared_size_over_limit():
+    data = make_zip([("a.txt", b"0" * 10_000)])  # compresses tiny
+    assert len(data) < 1000
+    with pytest.raises(ZipTooLarge):
+        read_zip(data, 5000, 10)
+
+
+def test_rejects_cumulative_declared_size_over_limit():
+    with pytest.raises(ZipTooLarge):
+        read([("a", b"0" * 600), ("b", b"0" * 600)], max_bytes=1000)
+
+
+def test_forged_header_cannot_bypass_limit():
+    data = bytearray(make_zip([("a.txt", b"0" * 100_000)]))
+    # forge file_size to 10 in both the local header and central directory
+    real = struct.pack("<I", 100_000)
+    fake = struct.pack("<I", 10)
+    assert data.count(real) == 2
+    data = bytes(data).replace(real, fake)
+    # zipfile itself enforces the header size (CRC failure) and our read is capped too;
+    # either way the forged header must not yield the full 100 KB.
+    with pytest.raises((ZipTooLarge, InvalidArchive)):
+        read_zip(data, 5000, 10)
+
+
+def test_nested_zip_is_kept_as_file_not_extracted():
+    inner = make_zip([("inner.py", b"x")])
+    out = read([("a.py", b"1"), ("nested.zip", inner)])
+    nested = next(f for f in out if f.path == "nested.zip")
+    assert nested.data == inner
+    assert len(out) == 2
+
+
+def test_empty_zip_returns_empty_list():
+    assert read_zip(make_zip([]), BIG, 10) == []
+
+
+def test_not_a_zip_raises_invalid_archive():
+    with pytest.raises(InvalidArchive):
+        read_zip(b"this is not a zip", BIG, 10)
+
+
+def test_non_utf8_filename_does_not_crash():
+    raw = make_zip([("cafX.py", b"1")]).replace(b"cafX.py", b"caf" + bytes([0xE9]) + b".py")
+    out = read_zip(raw, BIG, 10)  # decoded as cp437, never a crash
+    assert len(out) == 1
+    assert out[0].data == b"1"
+
+
+def test_encrypted_entry_raises_invalid_archive():
+    data = bytearray(make_zip([("a.py", b"secret")]))
+    local = data.index(b"PK")
+    central = data.index(b"PK")
+    data[local + 6] |= 0x1  # general-purpose flag bit 0 = encrypted
+    data[central + 8] |= 0x1
+    with pytest.raises(InvalidArchive):
+        read_zip(bytes(data), BIG, 10)
+
+
+def test_corrupt_data_raises_invalid_archive():
+    data = bytearray(make_zip([("a.py", b"hello world" * 100)]))
+    data[40] ^= 0xFF
+    with pytest.raises(InvalidArchive):
+        read_zip(bytes(data), BIG, 10)
