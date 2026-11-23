@@ -33,9 +33,10 @@ See `.env.example` for every key with comments. The ones you must set:
 - `ADMIN_PASSWORD_HASH`: bcrypt hash of the admin password (max 72 bytes), generated with the
   project's own helper (run from `backend/`):
   `python -c "from app.auth import hash_password;print(hash_password('your-password'))"`
-- `GITHUB_TOKEN`: only needed for GitHub imports.
+- `GITHUB_TOKEN`: only needed for GitHub imports and the PR review worker.
 
-Others: `DATABASE_URL`, `SNAPSHOT_DIR`, `MAX_ZIP_BYTES`, `MAX_ZIP_ENTRIES`, `ENABLE_DOCS`
+Others: `DATABASE_URL`, `SNAPSHOT_DIR`, `MAX_ZIP_BYTES`, `MAX_ZIP_ENTRIES`, `POLL_INTERVAL_SECONDS` (default 120), `MAX_PR_FILES` (default 500),
+`MAX_PATCH_BYTES` (default 200000), `ENABLE_DOCS`
 (default false: no `/docs`, `/redoc`, `/openapi.json`) and `ALLOWED_HOSTS` (a JSON list, default
 `["127.0.0.1", "localhost"]`; requests with any other `Host` header get 400).
 
@@ -58,7 +59,8 @@ python -W error -m pytest -q
 ```
 
 Needs the Postgres container. The suite creates `codeguard_test` itself and rebuilds its
-schema on every run.
+schema on every run. As a safety guard, the suite refuses to run if the test database name
+(from `TEST_DATABASE_URL`) does not end in `_test`.
 
 ## Endpoints
 
@@ -91,6 +93,71 @@ curl -s -X POST http://127.0.0.1:8000/projects/$PID/snapshots/zip \
 
 `stack.skipped_paths` in a snapshot lists the first 1000 skipped files with a reason (for
 example `too_large`, `unsafe_path`, `path_collision`); `stack.skipped_count` is the true total.
+
+## PR review (Plan 2A)
+
+Plan 2A adds pull request **intake**: a background worker polls GitHub for open pull requests
+of projects that opted in, records each head commit as a revision, stores the changed files,
+patches and changed line ranges, and takes a full snapshot of the head commit (reusing the
+Plan 1 snapshot and stack detection). There is no analysis, no AI and no comment posting yet.
+
+**Enable review on a project** (GitHub projects only):
+
+```bash
+curl -s -X PATCH http://127.0.0.1:8000/projects/$PID \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"review_enabled": true}'
+```
+
+**Token.** Set `GITHUB_TOKEN` in `.env`. A fine-grained personal access token needs the
+repository permissions `pull requests: read` and `contents: read` on the repositories you
+review.
+
+**Run the worker** from `backend/` with `python -m app.worker`, in addition to the API. It
+exits with an error if `GITHUB_TOKEN` is unset. `start.ps1` starts it for you when
+`GITHUB_TOKEN` is set in `backend/.env` (output goes to the git-ignored `backend/worker.log`)
+and stops it when the API stops; without a token it prints one message and runs the API only.
+`POST /projects/{id}/poll` queues an immediate poll.
+
+**What is stored:** pull requests; one revision per head commit (a force-push adds a revision,
+older ones are kept); changed files with status, additions/deletions, previous path for
+renames and the patch; the changed head-side line ranges per file (the whole file when GitHub
+gives no patch); and a head-commit snapshot per revision.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| PATCH | `/projects/{id}` | `{"review_enabled": bool}`; github projects only |
+| POST | `/projects/{id}/poll` | 202 `{"queued": bool}`; 409 if review is off |
+| GET | `/projects/{id}/pulls` | newest first, with the latest revision status |
+| GET | `/pulls/{id}` | pull request with its revisions |
+| GET | `/revisions/{id}/files` | `?include_patch=true` adds the patch text |
+
+**Known limits**
+
+- Polling interval is 120 s by default (`POLL_INTERVAL_SECONDS`).
+- Draft pull requests are not ingested (they are listed, without a revision).
+- At most 500 changed files (`MAX_PR_FILES`) and 200 KB per patch (`MAX_PATCH_BYTES`); beyond
+  that the revision is marked `patches_truncated` and the patch is dropped (whole-file range).
+- Fork pull requests: the head snapshot is fetched as the tarball of the **base** repository
+  at the head SHA, which assumes GitHub serves fork commits that way. This is unverified until
+  tried with a real token; the fallback `refs/pull/<n>/head` is not implemented.
+- No analysis, AI review or comment posting yet (Plans 2B-2D and 3).
+- On Windows the worker only shuts down gracefully on Ctrl+C. `start.ps1` stops it with
+  `taskkill /PID <id> /T /F` (the whole process tree), which kills it; that is acceptable
+  because interrupted jobs are recovered through the stale-lock path. Closing the console
+  window instead of pressing Ctrl+C leaves the hidden worker running: stop it manually. The
+  next `start.ps1` would start a second worker, which is safe because of job dedupe, but both
+  write to `worker.log`.
+- A failed revision (token missing `contents: read`, rate-limit retries exhausted, or
+  `superseded: head moved`) is not retried automatically: the poller only creates revisions
+  for new head SHAs, so the pull request has no usable revision until the next push. A manual
+  retry endpoint is planned.
+- Storage: every non-draft pull request head commit stores a full snapshot copy (up to
+  `MAX_ZIP_BYTES` = 200 MB each) plus its patches in Postgres, with no retention yet. Enabling
+  review on a repository with many open pull requests immediately stores one snapshot per pull
+  request. PR snapshots (`source_ref` starting with `pr:`) appear in
+  `GET /projects/{id}/snapshots`.
+- A hard kill in the middle of an ingest can leave an orphaned snapshot directory in the store.
 
 ## Known limits
 

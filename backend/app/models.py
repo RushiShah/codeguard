@@ -2,8 +2,8 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    JSON, BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String,
-    UniqueConstraint, func,
+    JSON, BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String,
+    Text, UniqueConstraint, func, text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -46,6 +46,9 @@ class Project(_Common, Base):
     privacy_mode: Mapped[str] = mapped_column(
         String(16), default="full_ai", server_default="full_ai"
     )
+    review_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    pulls_etag: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    last_polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     snapshots: Mapped[list["Snapshot"]] = relationship(back_populates="project")
 
@@ -82,3 +85,96 @@ class SnapshotFile(_Common, Base):
     is_binary: Mapped[bool] = mapped_column(Boolean, default=False)
 
     snapshot: Mapped[Snapshot] = relationship(back_populates="files")
+
+
+class PullRequest(_Common, Base):
+    __tablename__ = "pull_requests"
+    __table_args__ = (
+        UniqueConstraint("project_id", "number", name="uq_pull_requests_project_id_number"),
+        CheckConstraint("state in ('open','closed','merged')", name="ck_pull_requests_state"),
+    )
+
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"), index=True)
+    number: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(512))
+    author: Mapped[str] = mapped_column(String(255))
+    state: Mapped[str] = mapped_column(String(16))
+    draft: Mapped[bool] = mapped_column(Boolean, default=False)
+    base_ref: Mapped[str] = mapped_column(String(255))
+    head_ref: Mapped[str] = mapped_column(String(255))
+    head_repo: Mapped[str] = mapped_column(String(255))
+    html_url: Mapped[str] = mapped_column(String(512))
+    latest_head_sha: Mapped[str] = mapped_column(String(40))
+
+
+class PullRequestRevision(_Common, Base):
+    __tablename__ = "pull_request_revisions"
+    __table_args__ = (
+        UniqueConstraint(
+            "pull_request_id", "head_sha", name="uq_pull_request_revisions_pull_request_id_head_sha"
+        ),
+        CheckConstraint(
+            "status in ('pending','ingesting','ready','failed')",
+            name="ck_pull_request_revisions_status",
+        ),
+    )
+
+    pull_request_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("pull_requests.id"), index=True)
+    head_sha: Mapped[str] = mapped_column(String(40))
+    base_sha: Mapped[str] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(16))
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    snapshot_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("snapshots.id"), nullable=True, index=True
+    )
+    files_total: Mapped[int] = mapped_column(Integer, default=0)
+    patches_truncated: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class PullRequestFile(_Common, Base):
+    __tablename__ = "pull_request_files"
+    __table_args__ = (
+        UniqueConstraint("revision_id", "path", name="uq_pull_request_files_revision_id_path"),
+    )
+
+    revision_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("pull_request_revisions.id"), index=True
+    )
+    path: Mapped[str] = mapped_column(String(1024))
+    previous_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    status: Mapped[str] = mapped_column(String(16))
+    additions: Mapped[int] = mapped_column(Integer, default=0)
+    deletions: Mapped[int] = mapped_column(Integer, default=0)
+    patch: Mapped[str | None] = mapped_column(Text, nullable=True)
+    patch_available: Mapped[bool] = mapped_column(Boolean, default=False)
+    changed_ranges: Mapped[list] = mapped_column(JSON, default=list)
+
+
+class Job(_Common, Base):
+    __tablename__ = "jobs"
+    __table_args__ = (
+        CheckConstraint("kind in ('poll_project','ingest_revision')", name="ck_jobs_kind"),
+        CheckConstraint("status in ('queued','running','done','failed')", name="ck_jobs_status"),
+        Index(
+            "uq_jobs_active_kind_dedupe_key",
+            "kind",
+            "dedupe_key",
+            unique=True,
+            postgresql_where=text("status in ('queued','running')"),
+        ),
+        Index("ix_jobs_status_run_after", "status", "run_after"),
+    )
+
+    kind: Mapped[str] = mapped_column(String(32))
+    dedupe_key: Mapped[str] = mapped_column(String(255))
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    run_after: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        default=lambda: datetime.now(timezone.utc),
+    )
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
