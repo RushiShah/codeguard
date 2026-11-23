@@ -23,6 +23,7 @@ from app.models import (
     PullRequest,
     PullRequestFile,
     PullRequestRevision,
+    RevisionAnalysis,
     Snapshot,
 )
 from app.review.github_api import ChangedFile, PullsPage, PullSummary
@@ -145,6 +146,11 @@ def only_job(sf):
         return s.scalars(sa.select(Job)).one()
 
 
+def job_of(sf, kind):
+    with sf() as s:
+        return s.scalars(sa.select(Job).where(Job.kind == kind)).one()
+
+
 def past():
     return NOW - timedelta(hours=1)
 
@@ -220,7 +226,7 @@ def test_ingest_job_end_to_end(sf, store):
     rid = queue_ingest(sf)
     out, _ = run(sf, store, FakeApi(files=changed()))
     assert out is True
-    assert only_job(sf).status == "done"
+    assert job_of(sf, "ingest_revision").status == "done"
     with sf() as s:
         r = s.get(PullRequestRevision, rid)
         assert r.status == "ready" and r.snapshot_id is not None
@@ -447,6 +453,10 @@ def test_lost_lease_on_already_ready_revision_keeps_its_snapshot(sf, store):
     run(sf, store, FakeApi(files=changed()))
     with sf() as s:
         snap_id = s.get(PullRequestRevision, rid).snapshot_id
+        # keep the follow-up analysis job out of the way of this ingest-only scenario
+        s.execute(
+            sa.update(Job).where(Job.kind == "analyze_revision").values(status="done")
+        )
         enqueue(s, "ingest_revision", str(rid), {"revision_id": str(rid)}, run_after=past())
         s.commit()
     with sf() as s:
@@ -577,3 +587,168 @@ def test_stolen_lease_leaves_last_polled_at(sf, store):
     run(sf, store, FakeApi(error=GitHubAuthError("x"), on_call=steal_lease(sf)))
     assert only_job(sf).status == "running"
     assert polled_at(sf, pid) is None
+
+
+# ---- analyze_revision ----
+
+LIB_BASE = NL.join(["def helper(x):", "    return x + 1", "", "", "def other():", "    return 2", ""])
+LIB_HEAD = NL.join(["def other():", "    return 2", ""])
+APP = NL.join(["from lib import other", "", "", "def run_app():", "    return helper(1)", ""])
+LIB_PATCH = NL.join([
+    "@@ -1,6 +1,2 @@", "-def helper(x):", "-    return x + 1", "-", "-",
+    " def other():", "     return 2",
+])
+
+
+class AnalyzeApi(FakeApi):
+    def __init__(self, base=None, get_error=None, **kw):
+        super().__init__(**kw)
+        self.base = dict(base or {})
+        self.get_error = get_error
+        self.get_calls = []
+
+    def get_file(self, repo, path, ref, max_bytes):
+        self.get_calls.append((repo, path, ref))
+        if self.get_error is not None:
+            raise self.get_error
+        data = self.base.get(path)
+        return data.encode() if data is not None else None
+
+
+def lib_changed():
+    return [ChangedFile("lib.py", None, "modified", 0, 4, LIB_PATCH)]
+
+
+def fetcher_lib(repo, ref, token):
+    return FetchResult(ref, [RawFile("lib.py", LIB_HEAD.encode()), RawFile("app.py", APP.encode())], [])
+
+
+def analyses(sf):
+    with sf() as s:
+        return list(s.scalars(sa.select(RevisionAnalysis)))
+
+
+def ingest_ready(sf, store):
+    """Run an ingest job to success; returns the revision id (analysis job then queued)."""
+    rid = queue_ingest(sf)
+    run(sf, store, AnalyzeApi(files=lib_changed()), fetcher_lib)
+    assert job_of(sf, "ingest_revision").status == "done"
+    return rid
+
+
+def test_successful_ingest_enqueues_one_analyze_job(sf, store):
+    rid = ingest_ready(sf, store)
+    job = job_of(sf, "analyze_revision")
+    assert job.status == "queued"
+    assert job.dedupe_key == f"analyze:{rid}"
+    assert job.payload == {"revision_id": str(rid)}
+
+
+def test_reingest_of_ready_revision_does_not_enqueue_analyze(sf, store):
+    rid = ingest_ready(sf, store)
+    with sf() as s:
+        s.execute(sa.update(Job).values(status="done"))
+        enqueue(s, "ingest_revision", str(rid), {"revision_id": str(rid)}, run_after=past())
+        s.commit()
+    run(sf, store, AnalyzeApi(files=lib_changed()), fetcher_lib)
+    with sf() as s:
+        assert s.scalar(
+            sa.select(sa.func.count()).select_from(Job).where(Job.kind == "analyze_revision")
+        ) == 1
+        assert {j.status for j in s.scalars(sa.select(Job))} == {"done"}
+
+
+def test_failed_ingest_does_not_enqueue_analyze(sf, store):
+    queue_ingest(sf, max_attempts=1)
+    run(sf, store, FakeApi(error=GitHubUnavailable("x")))
+    with sf() as s:
+        assert s.scalars(sa.select(Job.kind)).all() == ["ingest_revision"]
+
+
+def test_analyze_job_stores_analysis(sf, store):
+    rid = ingest_ready(sf, store)
+    api = AnalyzeApi(base={"lib.py": LIB_BASE})
+    out, seen = run(sf, store, api)
+    assert out is True and seen == [TOKEN]
+    assert job_of(sf, "analyze_revision").status == "done"
+    assert api.get_calls == [("o/r", "lib.py", "b" * 40)]
+    [a] = analyses(sf)
+    assert a.revision_id == rid and a.status == "ready" and a.risk_level == "high"
+    assert any("helper" in r for r in a.risk_reasons)
+    with sf() as s:
+        assert s.get(PullRequestRevision, rid).status == "ready"
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_analyze_job_for_missing_or_unready_revision_is_noop(sf, store, missing):
+    with sf() as s:
+        if missing:
+            rid = "00000000-0000-0000-0000-000000000001"
+        else:
+            rid = str(seed_revision(s, status="pending").id)
+        enqueue(s, "analyze_revision", f"analyze:{rid}", {"revision_id": rid}, run_after=past())
+        s.commit()
+    api = AnalyzeApi(get_error=AssertionError("must not be called"))
+    assert run(sf, store, api)[0] is True
+    assert only_job(sf).status == "done"
+    assert api.get_calls == [] and analyses(sf) == []
+
+
+def test_exhausted_analyze_job_fails_without_touching_revision(sf, store):
+    rid = ingest_ready(sf, store)
+    with sf() as s:
+        before = s.get(PullRequestRevision, rid)
+        snap, status, error = before.snapshot_id, before.status, before.error
+        s.scalars(sa.select(Job).where(Job.kind == "analyze_revision")).one().max_attempts = 1
+        s.commit()
+    run(sf, store, AnalyzeApi(base={"lib.py": LIB_BASE}, get_error=RuntimeError("x " + TOKEN)))
+    job = job_of(sf, "analyze_revision")
+    assert job.status == "failed" and job.last_error == "RuntimeError"
+    with sf() as s:
+        r = s.get(PullRequestRevision, rid)
+        assert (r.status, r.snapshot_id, r.error) == (status, snap, error) == ("ready", snap, None)
+        assert s.get(Snapshot, snap) is not None
+    assert analyses(sf) == []
+
+
+def test_retrying_analyze_job_is_requeued(sf, store):
+    rid = ingest_ready(sf, store)
+    run(sf, store, AnalyzeApi(get_error=RuntimeError("x")))
+    job = job_of(sf, "analyze_revision")
+    assert job.status == "queued" and job.attempts == 1 and job.last_error == "RuntimeError"
+    with sf() as s:
+        assert s.get(PullRequestRevision, rid).status == "ready"
+
+
+def test_analyze_auth_error_fails_immediately(sf, store, monkeypatch):
+    rid = ingest_ready(sf, store)
+    from app import worker
+
+    def boom(*a, **k):
+        raise GitHubAuthError("bad " + TOKEN)
+
+    monkeypatch.setattr(worker, "analyze_revision", boom)
+    run(sf, store, AnalyzeApi())
+    job = job_of(sf, "analyze_revision")
+    assert job.status == "failed" and job.attempts == 1
+    assert job.last_error == "github: authentication failed"
+    with sf() as s:
+        r = s.get(PullRequestRevision, rid)
+        assert r.status == "ready" and r.error is None and r.snapshot_id is not None
+
+
+def test_analyze_enqueue_failure_rolls_back_ingest_and_cleans_snapshot(sf, store, monkeypatch):
+    rid = queue_ingest(sf)
+    from app import worker
+
+    def boom(*a, **k):
+        raise RuntimeError("enqueue exploded")
+
+    monkeypatch.setattr(worker, "enqueue", boom)
+    run(sf, store, AnalyzeApi(files=lib_changed()), fetcher_lib)
+    assert not store.root.exists() or not any(store.root.iterdir())
+    with sf() as s:
+        assert s.get(PullRequestRevision, rid).status == "pending"
+        assert s.scalar(sa.select(sa.func.count()).select_from(Snapshot)) == 0
+    job = only_job(sf)
+    assert job.status == "queued" and job.last_error == "RuntimeError"

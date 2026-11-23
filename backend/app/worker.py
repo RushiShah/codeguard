@@ -34,6 +34,7 @@ from app.ingestion.github_source import (
 )
 from app.ingestion.store import LocalSnapshotStore, SnapshotStore
 from app.models import Job, Project, PullRequestRevision
+from app.review.analyze import analyze_revision
 from app.review.github_api import GitHubApi
 from app.review.ingest import ingest_revision
 from app.review.jobs import claim_next, complete, enqueue, fail
@@ -139,10 +140,39 @@ def _handle_ingest(session, claim, store, make_api, fetcher, token, settings):
         token,
         lambda api: ingest_revision(session, store, revision, api, fetcher, token, settings),
     )
-    return None if was_ready else revision.snapshot_id
+    if was_ready:
+        return None
+    snapshot_id = revision.snapshot_id
+    if revision.status == "ready":
+        # Same transaction as the ingest result: the job is visible only if the ingest commits.
+        # A dedupe hit (None) is fine. If enqueue fails, the caller rolls back and must not be
+        # left with an orphaned snapshot directory, so clean it up here.
+        try:
+            enqueue(session, "analyze_revision", f"analyze:{rid}", {"revision_id": str(rid)})
+        except BaseException:
+            _delete_snapshot(store, snapshot_id)
+            raise
+    return snapshot_id
 
 
-_HANDLERS = {"poll_project": _handle_poll, "ingest_revision": _handle_ingest}
+def _handle_analyze(session, claim, store, make_api, fetcher, token, settings):
+    rid = _uuid(claim.payload.get("revision_id"))
+    revision = session.get(PullRequestRevision, rid) if rid else None
+    if revision is None or revision.status != "ready":
+        return None  # nothing to analyze; not an error
+    _with_api(
+        make_api,
+        token,
+        lambda api: analyze_revision(session, store, revision, api, settings),
+    )
+    return None  # creates no snapshot
+
+
+_HANDLERS = {
+    "poll_project": _handle_poll,
+    "ingest_revision": _handle_ingest,
+    "analyze_revision": _handle_analyze,
+}
 
 
 # ---- failure classification ----
