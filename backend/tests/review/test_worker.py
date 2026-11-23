@@ -695,6 +695,19 @@ def test_analyze_job_for_missing_or_unready_revision_is_noop(sf, store, missing)
     assert api.get_calls == [] and analyses(sf) == []
 
 
+def test_analyze_job_is_noop_when_review_disabled(sf, store):
+    rid = ingest_ready(sf, store)
+    with sf() as s:
+        rev = s.get(PullRequestRevision, rid)
+        pr = s.get(PullRequest, rev.pull_request_id)
+        s.get(Project, pr.project_id).review_enabled = False
+        s.commit()
+    api = AnalyzeApi(get_error=AssertionError("must not be called"))
+    assert run(sf, store, api)[0] is True
+    assert job_of(sf, "analyze_revision").status == "done"
+    assert api.get_calls == [] and analyses(sf) == []
+
+
 def test_exhausted_analyze_job_fails_without_touching_revision(sf, store):
     rid = ingest_ready(sf, store)
     with sf() as s:

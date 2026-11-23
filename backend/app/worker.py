@@ -33,7 +33,7 @@ from app.ingestion.github_source import (
     fetch_repo,
 )
 from app.ingestion.store import LocalSnapshotStore, SnapshotStore
-from app.models import Job, Project, PullRequestRevision
+from app.models import Job, Project, PullRequest, PullRequestRevision
 from app.review.analyze import analyze_revision
 from app.review.github_api import GitHubApi
 from app.review.ingest import ingest_revision
@@ -160,6 +160,10 @@ def _handle_analyze(session, claim, store, make_api, fetcher, token, settings):
     revision = session.get(PullRequestRevision, rid) if rid else None
     if revision is None or revision.status != "ready":
         return None  # nothing to analyze; not an error
+    pr = session.get(PullRequest, revision.pull_request_id)
+    project = session.get(Project, pr.project_id) if pr else None
+    if project is None or not project.review_enabled:
+        return None  # review turned off since the job was queued; do not spend API quota
     _with_api(
         make_api,
         token,

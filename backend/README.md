@@ -186,8 +186,19 @@ without import resolution. An impact is flagged `ambiguous` when the name is com
   signature change; a removed symbol with a caller; an ambiguous name with at least
   `risk_medium_callers` callers; or a changed migration file (`migrations/`,
   `alembic/versions/`, `database/migrations/`, `*.sql`).
-- `unknown`: code files changed but none of them could be parsed.
-- `low`: everything else (no code files changed, no callers, or callers below thresholds).
+- `unknown`: code files changed but none of them could be parsed, **or** the result would be
+  `low` but the analysis is incomplete (see below).
+- `low`: everything else (no code files changed, no changed functions or classes, no
+  callers, or callers below thresholds), and only when the analysis is complete.
+
+**Incomplete analysis.** Each of these is a gap, listed as its own reason:
+the base version of a changed code file could not be fetched or parsed (deleted code can't be
+detected; `stats.base_files_unavailable`); base files skipped by `MAX_BASE_FILES` or a rate
+limit (`stats.base_files_skipped`); a changed code file not analyzed (size, file limit,
+unreadable or parse error); a truncated PR file list or patch (`stats.pr_files_truncated`);
+and renamed code files (importers of the old path are not checked). With any gap a would-be
+`low` becomes `unknown`. `medium` and `high` stay as they are (they rest on positive
+evidence) but still list the gaps, so a partial result says it is partial.
 
 **Settings** (`.env`, upper case): `RISK_HIGH_CALLERS` (10), `RISK_MEDIUM_CALLERS` (3),
 `MAX_INDEX_FILES` (20000 files parsed per snapshot), `MAX_INDEX_FILE_BYTES` (1 MB per file,
@@ -218,7 +229,8 @@ also the base-file size cap) and `MAX_BASE_FILES` (100 base files fetched per an
   ],
   "stats": {"files_indexed": 2, "files_skipped_size": 0, "files_skipped_limit": 0,
             "files_unreadable": 0, "parse_errors": 0, "base_files_fetched": 1,
-            "base_files_skipped": 0, "changed_symbols_total": 1, "impacts_total": 1},
+            "base_files_skipped": 0, "base_files_unavailable": 0,
+            "pr_files_truncated": false, "changed_symbols_total": 1, "impacts_total": 1},
   "created_at": "2026-11-23T12:38:17.285946Z"
 }
 ```
@@ -234,11 +246,23 @@ also the base-file size cap) and `MAX_BASE_FILES` (100 base files fetched per an
   not refresh an existing analysis.
 - Base files are fetched for at most `MAX_BASE_FILES` changed files; beyond that, removed
   symbols in the remaining files are not detected (`stats.base_files_skipped`). A base file
-  that cannot be fetched falls back to the changed line ranges; a GitHub authentication
-  error instead fails the analysis job (no analysis is stored).
-- A pull request that only deletes code files that have no callers reports `unknown` (no
-  changed code file is left to parse).
-- Each analysis re-parses the whole head snapshot, so cost grows with repository size.
+  that cannot be fetched falls back to the changed line ranges
+  (`stats.base_files_unavailable`); either gap turns a would-be `low` into `unknown`. A
+  GitHub authentication error instead fails the analysis job (no analysis is stored).
+- `tested` is name-matched too: a test that calls an unrelated function with the same name
+  counts, and then suppresses the "untested" `medium`.
+- Only functions, methods and classes are tracked. Edits to top-level code, constants,
+  class fields or imports produce no changed symbol (the reason says so).
+- `pr_files_truncated` is set when the PR file list was cut at `MAX_PR_FILES` (or GitHub's
+  cap), a file entry was dropped, or a patch was too big to store; it cannot tell these apart,
+  so all of them count as a gap.
+- A permanently failed analysis job (for example a final authentication error, or retries
+  exhausted) stores no analysis row, so the API keeps answering `no analysis yet`.
+- Changed files are indexed first, so the `MAX_INDEX_FILES` limit skips unchanged files
+  before changed ones; callers in skipped files are still missed.
+- An analysis job queued before review was turned off for the project does nothing.
+- Each analysis re-parses the whole head snapshot, so cost grows with repository size. The
+  worker logs the duration, files indexed and bytes read for each analysis.
 
 ## Known limits
 
