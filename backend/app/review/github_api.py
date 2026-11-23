@@ -6,10 +6,12 @@ token is kept off every repr, and exceptions are raised outside any ``except`` b
 neither ``__context__`` nor ``__cause__`` can carry httpx's request (and its headers).
 """
 
+import base64
+import binascii
 import json
 import re
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -41,6 +43,8 @@ _MAX_PULL_PAGES = 50
 _GITHUB_FILE_CAP = 3000
 _LINK_ITEM_RE = re.compile(r"<([^>]*)>([^<]*)")
 _ETAG_RE = re.compile(r"[\x20-\x7E]{1,255}")
+_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_MAX_PATH = 1024
 _BAD_SHAPE = "unexpected response shape from GitHub"
 
 
@@ -299,3 +303,36 @@ class GitHubApi:
                 # GitHub silently stops at its cap with no next link.
                 return files, len(files) >= _GITHUB_FILE_CAP
         raise GitHubUnavailable("too many pages of changed files")
+
+    def get_file(self, repo: str, path: str, ref: str, max_bytes: int) -> bytes | None:
+        _check_repo(repo)
+        _check_positive(max_bytes, "max_bytes")
+        if not isinstance(ref, str) or not _SHA_RE.fullmatch(ref):
+            raise ValueError("ref must be a 40-character lowercase hex sha")
+        if (
+            not isinstance(path, str)
+            or not path
+            or len(path) > _MAX_PATH
+            or "\x00" in path
+            or ".." in path.split("/")
+        ):
+            raise ValueError("invalid path")
+        try:
+            _, _, data = self._get(f"/repos/{repo}/contents/{quote(path, safe='/')}?ref={ref}")
+        except GitHubNotFound:
+            return None
+        if not isinstance(data, dict) or data.get("type") != "file":
+            return None
+        size = data.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0 or size > max_bytes:
+            return None
+        content = data.get("content")
+        if data.get("encoding") != "base64" or not isinstance(content, str):
+            return None
+        try:
+            raw = base64.b64decode("".join(content.split()), validate=True)
+        except (binascii.Error, ValueError):
+            return None
+        if len(raw) > max_bytes:
+            return None
+        return raw
