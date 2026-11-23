@@ -130,6 +130,9 @@ def _handle_ingest(session, claim, store, make_api, fetcher, token, settings):
     revision = session.get(PullRequestRevision, rid) if rid else None
     if revision is None:
         return None
+    # Lock and reload first: another run may have made it ready since the unlocked get, and
+    # then the snapshot on it is not ours to delete.
+    session.refresh(revision, with_for_update=True)
     was_ready = revision.status == "ready"
     _with_api(
         make_api,
@@ -192,13 +195,14 @@ def _record_failure(session_factory, claim: _Claim, exc: Exception) -> str:
             if job is None:
                 session.rollback()
                 return "lease lost"
-            if final:
-                # fail() retries while attempts < max_attempts; exhaust them so it ends failed.
-                job.max_attempts = job.attempts
             fail(
                 session, job, job_error,
                 retry_in_s=min(60 * 2**job.attempts, MAX_BACKOFF_S),
             )
+            if final:  # non-retryable: override fail()'s requeue, leave max_attempts alone
+                job.status = "failed"
+                job.locked_at = None
+                session.flush()
             if job.status == "failed" and claim.kind == "ingest_revision":
                 rid = _uuid(claim.payload.get("revision_id"))
                 revision = (
@@ -266,8 +270,15 @@ def _run_handler(session_factory, store, make_api, fetcher, claim: _Claim, setti
     return "done"
 
 
-def main() -> int:
+def _configure_logging() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    # httpx logs request URLs at INFO; the codeload redirect URL carries a temporary token.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def main() -> int:
+    _configure_logging()
     settings = get_settings()
     code = _preflight(settings)
     if code:

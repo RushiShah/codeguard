@@ -27,7 +27,7 @@ from app.models import (
 )
 from app.review.github_api import ChangedFile, PullsPage, PullSummary
 from app.review.jobs import enqueue
-from app.worker import _preflight, run_one, schedule_polls
+from app.worker import _configure_logging, _preflight, run_one, schedule_polls
 
 TOKEN = "ghp_SECRETTOKEN123"
 HEAD = "a" * 40
@@ -395,6 +395,102 @@ def test_logs_one_line_without_secrets(sf, store, caplog):
         run(sf, store, FakeApi(error=RuntimeError("x " + TOKEN)))
     assert TOKEN not in caplog.text and "Traceback" not in caplog.text
     assert any("poll_project" in r.getMessage() for r in caplog.records)
+
+
+def test_stolen_lease_only_locked_at_changes(sf, store):
+    queue_poll(sf)
+
+    def steal():
+        with sf() as s2:
+            j = s2.scalars(sa.select(Job)).one()
+            j.locked_at = NOW + timedelta(minutes=5)
+            s2.commit()
+
+    run(sf, store, FakeApi([summary()], on_call=steal))
+    job = only_job(sf)
+    assert job.status == "running" and job.attempts == 1 and job.locked_at == NOW + timedelta(minutes=5)
+
+
+def test_stolen_lease_only_attempts_changes(sf, store):
+    queue_poll(sf)
+
+    def steal():
+        with sf() as s2:
+            j = s2.scalars(sa.select(Job)).one()
+            j.attempts += 1
+            s2.commit()
+
+    run(sf, store, FakeApi(error=RuntimeError("x"), on_call=steal))
+    job = only_job(sf)
+    assert job.status == "running" and job.attempts == 2 and job.last_error is None
+
+
+def test_stolen_lease_on_ingest_failure_does_not_fail_revision(sf, store):
+    rid = queue_ingest(sf, max_attempts=1)
+
+    class Api(FakeApi):
+        def list_pull_files(self, repo, number, max_files):
+            steal_lease(sf)()
+            raise GitHubRateLimited("x")
+
+    run(sf, store, Api())
+    assert only_job(sf).status == "running"
+    with sf() as s:
+        r = s.get(PullRequestRevision, rid)
+        assert r.status == "pending" and r.error is None
+
+
+def test_lost_lease_on_already_ready_revision_keeps_its_snapshot(sf, store):
+    rid = queue_ingest(sf)
+    run(sf, store, FakeApi(files=changed()))
+    with sf() as s:
+        snap_id = s.get(PullRequestRevision, rid).snapshot_id
+        enqueue(s, "ingest_revision", str(rid), {"revision_id": str(rid)}, run_after=past())
+        s.commit()
+    with sf() as s:
+        s.execute(sa.update(Job).where(Job.status == "done").values(dedupe_key="old"))
+        s.commit()
+    run(sf, store, FakeApi(files=changed(), on_call=None))
+    # now steal during a no-op rerun
+    with sf() as s:
+        enqueue(s, "ingest_revision", str(rid), {"revision_id": str(rid)}, run_after=past())
+        s.commit()
+
+    def steal_any():
+        with sf() as s2:
+            j = s2.scalars(sa.select(Job).where(Job.status == "running")).one()
+            j.attempts += 1
+            s2.commit()
+
+    class Api(FakeApi):
+        def list_pull_files(self, repo, number, max_files):
+            steal_any()
+            return [], False
+
+    run(sf, store, Api())
+    with sf() as s:
+        assert s.get(Snapshot, snap_id) is not None
+    assert (store.root / str(snap_id)).exists()
+
+
+def test_configure_logging_silences_httpx(caplog):
+    root = logging.getLogger()
+    saved = (root.level, list(root.handlers))
+    for h in list(root.handlers):
+        root.removeHandler(h)
+    try:
+        _configure_logging()
+        assert logging.getLogger("httpx").level >= logging.WARNING
+        assert logging.getLogger("httpcore").level >= logging.WARNING
+        assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)
+    finally:
+        for h in list(root.handlers):
+            root.removeHandler(h)
+        for h in saved[1]:
+            root.addHandler(h)
+        root.setLevel(saved[0])
+        logging.getLogger("httpx").setLevel(logging.NOTSET)
+        logging.getLogger("httpcore").setLevel(logging.NOTSET)
 
 
 # ---- preflight ----
