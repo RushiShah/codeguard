@@ -2,6 +2,7 @@ import dataclasses
 import logging
 import subprocess
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -450,5 +451,94 @@ def test_types_shapes():
         "status", "exit_code", "stdout", "duration_ms",
     ]
     assert [x.name for x in dataclasses.fields(ContainerSpec)] == [
-        "image", "args", "src_dir", "rules_dir",
+        "image", "args", "src_dir", "rules_dir", "mask_files",
     ]
+    assert ContainerSpec(image="i", args=[], src_dir=Path("."), rules_dir=None).mask_files == []
+
+
+# --- mask mounts (empty file over e.g. /src/.gitleaksignore) ------------------------------
+
+BACKEND = Path(__file__).resolve().parents[3]
+
+
+def _masked(tmp_path, masks, rules=True):
+    sp = spec(tmp_path, rules=rules)
+    return dataclasses.replace(sp, mask_files=list(masks))
+
+
+def _mounts(argv):
+    return [argv[i + 1] for i, a in enumerate(argv) if a == "--mount"]
+
+
+def test_mask_mounts_follow_src_and_rules_before_image(tmp_path):
+    fake = FakePopen(code=0)
+    rules_root = tmp_path / "rulesroot"
+    run_container(
+        _masked(tmp_path, [".gitleaksignore", "sub/dir/.x"]),
+        make_settings(rules_dir=str(rules_root)),
+        popen=fake,
+    )
+    argv = fake.run_argv
+    empty = (rules_root / "empty").resolve()
+    assert _mounts(argv) == [
+        f"type=bind,source={(tmp_path / 'snap').resolve()},target=/src,readonly",
+        f"type=bind,source={(tmp_path / 'rules').resolve()},target=/rules,readonly",
+        f"type=bind,source={empty},target=/src/.gitleaksignore,readonly",
+        f"type=bind,source={empty},target=/src/sub/dir/.x,readonly",
+    ]
+    # Hardening intact and mounts sit between the tmpfs and the image.
+    i = argv.index("--tmpfs")
+    assert argv[:i] == [
+        "docker", "run", "--rm", "--name", argv[4],
+        "--network", "none",
+        "--read-only",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--pids-limit", "256",
+        "--memory", "1g",
+        "--cpus", "1.0",
+        "--user", "65534:65534",
+        "--pull", "never",
+    ]
+    assert argv[i + 1] == "/tmp:rw,noexec,nosuid,size=256m"
+    assert argv[i + 2 : i + 10 : 2] == ["--mount"] * 4
+    assert argv[i + 10 :] == ["example/tool:1.0", "--json", "/src"]
+
+
+def test_mask_without_rules_mount(tmp_path):
+    fake = FakePopen(code=0)
+    run_container(_masked(tmp_path, [".gitleaksignore"], rules=False), make_settings(), popen=fake)
+    mounts = _mounts(fake.run_argv)
+    assert len(mounts) == 2
+    assert mounts[1].endswith(",target=/src/.gitleaksignore,readonly")
+
+
+def test_relative_rules_dir_resolves_against_backend(tmp_path):
+    fake = FakePopen(code=0)
+    run_container(_masked(tmp_path, [".gitleaksignore"]), make_settings(), popen=fake)
+    empty = (BACKEND / "rules" / "empty").resolve()
+    assert _mounts(fake.run_argv)[-1] == (
+        f"type=bind,source={empty},target=/src/.gitleaksignore,readonly"
+    )
+
+
+def test_repo_empty_mask_file_exists_and_is_empty():
+    empty = BACKEND / "rules" / "empty"
+    assert empty.is_file()
+    assert empty.stat().st_size == 0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "", " ", ".", "./x", "..", "../x", "a/../b", "a/..", "/etc/passwd", "/src/x",
+        "a//b", "a/", "a,b", "a,readonly=false", 'a"b', "a" + chr(10) + "b",
+        "a" + chr(13) + "b", "a" + chr(0) + "b", "a" + chr(92) + "b", "C:/x", "C:x",
+        None, 5,
+    ],
+)
+def test_bad_mask_path_rejected_before_spawn(tmp_path, bad):
+    fake = FakePopen(code=0)
+    with pytest.raises(ValueError):
+        run_container(_masked(tmp_path, [bad]), make_settings(), popen=fake)
+    assert fake.calls == []

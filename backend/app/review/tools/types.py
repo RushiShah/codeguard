@@ -1,6 +1,6 @@
 """Shared value types for the deterministic analysis tools (Semgrep, Gitleaks, Ruff)."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -35,13 +35,16 @@ class ContainerSpec:
     """A sandboxed tool invocation.
 
     ``src_dir`` is mounted read-only at ``/src``; ``rules_dir`` (when set) read-only at
-    ``/rules``. ``args`` is everything after the image name.
+    ``/rules``. ``args`` is everything after the image name. Each ``mask_files`` entry
+    (a path relative to ``/src``) is hidden by a read-only bind mount of an empty file
+    over ``/src/<path>``; the path must exist in ``src_dir``.
     """
 
     image: str
     args: list[str]
     src_dir: Path
     rules_dir: Path | None
+    mask_files: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -72,9 +75,19 @@ class ToolRunResult:
 
 
 class ToolAdapter(Protocol):
+    """A deterministic tool run in the sandbox.
+
+    ``mask_paths`` lists snapshot-relative files the tool would otherwise read as
+    repository-controlled configuration (e.g. gitleaks' ``.gitleaksignore``); each is
+    hidden behind an empty file. A bind mount over a nonexistent target fails, so the
+    caller passes as ``ContainerSpec.mask_files`` only the paths that exist in the
+    snapshot. Adapters that need no masking leave it empty.
+    """
+
     name: str
     uses_rules: bool
     ok_exit_codes: frozenset[int]
+    mask_paths: tuple[str, ...] = ()
 
     def image(self, settings: "Settings") -> str: ...
 

@@ -55,6 +55,7 @@ def test_adapter_identity():
     assert ADAPTER.name == "gitleaks"
     assert ADAPTER.uses_rules is True
     assert ADAPTER.ok_exit_codes == frozenset({0, 1})
+    assert ADAPTER.mask_paths == (".gitleaksignore",)
     assert ADAPTER.image(_settings()) == "zricethezav/gitleaks:v8.21.2"
     assert ADAPTER.image(_settings(gitleaks_image="example/gl:1")) == "example/gl:1"
 
@@ -234,12 +235,16 @@ def test_nul_cleaned_from_text_fields():
 # --- parse: empty / invalid ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("raw", [b"", b"   \n", b"null", b"[]"])
-def test_empty_outputs(raw):
-    assert ADAPTER.parse(raw) == []
+def test_clean_output_is_no_findings():
+    assert ADAPTER.parse(b"[]") == []
+    assert ADAPTER.parse(b"[]\n") == []
 
 
-@pytest.mark.parametrize("raw", [b"{not json", b"[1,", b"\xff\xfe", b'{"a": 1}', b'"x"', b"3"])
+# Empty stdout means gitleaks failed (a clean run always prints "[]"): never "no findings".
+@pytest.mark.parametrize(
+    "raw",
+    [b"", b"   \n", b"null", b"{not json", b"[1,", b"\xff\xfe", b'{"a": 1}', b'"x"', b"3"],
+)
 def test_invalid_output_raises(raw):
     with pytest.raises(ValueError):
         ADAPTER.parse(raw)

@@ -7,7 +7,12 @@ Verified against zricethezav/gitleaks:v8.21.2 under the sandbox hardening:
 - ``--config`` takes precedence over the repository's own ``.gitleaks.toml``.
 - ``--ignore-gitleaks-allow`` stops ``gitleaks:allow`` comments in the reviewed code from
   suppressing findings.
-- Exit 0 = no leaks (stdout ``[]``), 1 = leaks found (and also gitleaks' own fatal errors).
+- Exit 0 = no leaks (stdout ``[]``), 1 = leaks found (and also gitleaks' own fatal errors,
+  which print nothing to stdout, so empty stdout is a failure, never "no findings").
+- gitleaks always reads ``<scan path>/.gitleaksignore`` (no flag disables it), so that file
+  is masked with an empty file (``mask_paths``).
+- ``--max-target-megabytes 1`` compares whole megabytes: files up to just under 2 MB are
+  still scanned.
 """
 
 import json
@@ -50,6 +55,7 @@ class GitleaksAdapter:
     name = "gitleaks"
     uses_rules = True
     ok_exit_codes = frozenset({0, 1})
+    mask_paths = (".gitleaksignore",)
 
     def image(self, settings: Settings) -> str:
         return settings.gitleaks_image
@@ -60,10 +66,9 @@ class GitleaksAdapter:
     def parse(self, stdout: bytes) -> list[ToolFinding]:
         text = stdout.decode("utf-8")  # UnicodeDecodeError is a ValueError
         if not text.strip():
-            return []
+            # A clean run prints "[]"; nothing at all means gitleaks itself failed.
+            raise ValueError("gitleaks produced no report")
         data = json.loads(text)
-        if data is None:
-            return []
         if not isinstance(data, list):
             raise ValueError("gitleaks report is not a JSON array")
         findings: list[ToolFinding] = []

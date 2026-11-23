@@ -3,6 +3,7 @@
 Containers get no network, a read-only root, no capabilities, no privilege escalation,
 pid/memory/cpu limits, an unprivileged user, a small noexec tmpfs, and read-only bind
 mounts of the snapshot (``/src``) and rules (``/rules``). Images are never pulled.
+Masked snapshot files are hidden behind a read-only bind mount of an empty file.
 
 stderr is never captured (DEVNULL): docker-level failures are classified by exit code
 alone (125/126/127), so tool or daemon messages can never reach results or logs.
@@ -29,6 +30,9 @@ _JOIN_SECONDS = 10
 _DOCKER_UNAVAILABLE_CODES = frozenset({125, 126, 127})
 # Characters that would break or inject into the --mount CSV value.
 _BAD_MOUNT_CHARS = (",", '"', "\n", "\r", "\x00")
+_BS = chr(92)
+# backend/ (this file is backend/app/review/tools/sandbox.py).
+_BACKEND_DIR = Path(__file__).resolve().parents[3]
 
 
 def _mount(path: Path, target: str) -> str:
@@ -38,10 +42,39 @@ def _mount(path: Path, target: str) -> str:
     return f"type=bind,source={source},target={target},readonly"
 
 
+def _mask_target(raw: object) -> str:
+    """``/src/<raw>`` for a safe snapshot-relative mask path; ValueError otherwise."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"invalid mask path: {raw!r}")
+    if any(c in raw for c in (*_BAD_MOUNT_CHARS, _BS)) or raw.startswith("/"):
+        raise ValueError(f"invalid mask path: {raw!r}")
+    if len(raw) >= 2 and raw[1] == ":":
+        raise ValueError(f"invalid mask path: {raw!r}")
+    if any(seg in ("", ".", "..") for seg in raw.split("/")):
+        raise ValueError(f"invalid mask path: {raw!r}")
+    return f"/src/{raw}"
+
+
+def _empty_file(settings: Settings) -> Path:
+    """The zero-byte file mounted over masked paths: ``<rules_dir>/empty``.
+
+    A relative ``rules_dir`` is resolved against ``backend/``.
+    """
+    rules = Path(settings.rules_dir)
+    if not rules.is_absolute():
+        rules = _BACKEND_DIR / rules
+    return rules / "empty"
+
+
 def _argv(spec: ContainerSpec, settings: Settings, name: str) -> list[str]:
     mounts = ["--mount", _mount(spec.src_dir, "/src")]
     if spec.rules_dir is not None:
         mounts += ["--mount", _mount(spec.rules_dir, "/rules")]
+    if spec.mask_files:
+        targets = [_mask_target(m) for m in spec.mask_files]
+        empty = _empty_file(settings)
+        for target in targets:
+            mounts += ["--mount", _mount(empty, target)]
     return [
         settings.docker_bin, "run", "--rm", "--name", name,
         "--network", "none",
