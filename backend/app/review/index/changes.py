@@ -65,7 +65,9 @@ def find_changed_symbols(
         if ch.status == "added":
             out.extend(_changed(s, ch.path, "added") for s in head_fi.symbols)
             continue
-        if base_fi is None:
+        # A file that failed to parse has a partial symbol list; comparing it
+        # would invent added/removed symbols, so use the overlap fallback.
+        if base_fi is None or base_fi.parse_error or head_fi.parse_error:
             out.extend(
                 _changed(s, ch.path, "modified")
                 for s in head_fi.symbols
