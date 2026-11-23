@@ -116,6 +116,16 @@ def test_limit_sorted_order():
     assert idx.stats.files_skipped_limit == 2
 
 
+def test_limit_indexes_priority_paths_first():
+    files = {n: b"x = 1\n" for n in ["d.py", "b.py", "a.py", "c.py"]}
+    entries = [(p, len(d), False) for p, d in files.items()]
+    idx = build_index(
+        files.__getitem__, entries, settings(max_index_files=2), priority={"d.py"}
+    )
+    assert sorted(idx.files) == ["a.py", "d.py"]
+    assert idx.stats.files_indexed == 2 and idx.stats.files_skipped_limit == 2
+
+
 def test_unreadable():
     def read(path):
         if path == "bad.py":

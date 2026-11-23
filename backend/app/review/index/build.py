@@ -54,11 +54,15 @@ def build_index(
     read: Callable[[str], bytes],
     files: Iterable[tuple[str, int, bool]],
     settings: Settings,
+    priority: set[str] | None = None,
 ) -> CodeIndex:
+    """Index the files in path order; ``priority`` paths (e.g. the changed files) go first
+    so the ``max_index_files`` limit never skips them in favour of unchanged files."""
     index = CodeIndex()
     stats = index.stats
     seen: set[str] = set()
-    for path, size, is_binary in sorted(files, key=lambda f: f[0]):
+    first = priority or set()
+    for path, size, is_binary in sorted(files, key=lambda f: (f[0] not in first, f[0])):
         if path in seen:
             continue
         seen.add(path)
