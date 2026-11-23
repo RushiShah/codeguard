@@ -1,18 +1,43 @@
 import re
 
+MAX_PATH_LEN = 4096
+MAX_SEGMENT_LEN = 255
+_BACKSLASH = chr(92)
 _DRIVE = re.compile(r"^[A-Za-z]:")
+_FORBIDDEN_CHARS = frozenset(':<>"|?*')  # illegal in Windows file names
+_RESERVED = {"CON", "PRN", "AUX", "NUL"}
+_RESERVED |= {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+
+
+def _bad_segment(seg: str) -> bool:
+    if seg in ("", ".", ".."):
+        return True
+    if len(seg) > MAX_SEGMENT_LEN:
+        return True
+    if seg.endswith(".") or seg.endswith(" "):
+        return True
+    stem = seg.split(".", 1)[0].rstrip(" ")
+    return stem.upper() in _RESERVED
 
 
 def safe_path(name: str) -> str | None:
-    """Normalize an untrusted name to a POSIX relative path, or None if unsafe."""
-    if not name or "\x00" in name:
+    """Normalize an untrusted name to a POSIX relative path, or None if unsafe.
+
+    Must stay a superset of the rules LocalSnapshotStore enforces, and also
+    rejects names that are unsafe on Windows / case-insensitive hosts.
+    """
+    if not name or any(c in _FORBIDDEN_CHARS for c in name):
         return None
-    name = name.replace("\\", "/")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in name):
+        return None
+    name = name.replace(_BACKSLASH, "/")
     if name.startswith("/") or _DRIVE.match(name):
         return None
     if name.startswith("./"):
         name = name[2:]
+    if len(name) > MAX_PATH_LEN:
+        return None
     parts = name.split("/")
-    if any(p in ("", ".", "..") for p in parts):
+    if any(_bad_segment(p) for p in parts):
         return None
     return "/".join(parts)

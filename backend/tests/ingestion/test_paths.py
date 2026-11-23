@@ -21,3 +21,44 @@ def test_unsafe(name):
 )
 def test_safe(name, expected):
     assert safe_path(name) == expected
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "q?x", "q*x", "q<x", "q>x", "q|x", 'q"x', "ab:c.py", "a/b:c", "x:", "a:b/c",
+        "a\x01b", "a\tb", "a\nb", "a\x1fb", "a\x7fb",
+        "a./b", "a/b.", "a /b", "a/b ", "a/b...",
+        "CON", "con", "a/PRN.txt", "aux.tar.gz", "NUL", "com1", "COM9.py", "lpt3", "LPT9.c", "src/Nul.txt",
+        "a" * 256, "a/" + "b" * 256, "/".join(["abcdefgh"] * 600),
+    ],
+)
+def test_unsafe_extended(name):
+    assert safe_path(name) is None
+
+
+@pytest.mark.parametrize("name", ["console.py", "com10.py", "lpt.py", "aux_x", "a" * 255, "nulled/x"])
+def test_safe_lookalikes(name):
+    assert safe_path(name) == name
+
+
+TRICKY = [
+    "a.py", "a/b.py", "ab:c.py", "a b", "a ", "a.", "CON", "con.txt", "x" * 300, "..foo", ".hidden",
+    "a/./b", "a//b", "a" + chr(92) + "b", "./a", "a/", "\u00e9.py", "a\x00b", "a\x01", "~$x", "dir/.git/config",
+    "COM1", "a/nul", "q?x", "q*x", "q<x", "q|x", 'q"x', "../x", "/x",
+]
+
+
+@pytest.mark.parametrize("name", TRICKY)
+def test_accepted_by_safe_path_is_accepted_by_store(name, tmp_path):
+    from uuid import uuid4
+
+    from app.ingestion.store import LocalSnapshotStore
+
+    norm = safe_path(name)
+    if norm is None:
+        return
+    store = LocalSnapshotStore(tmp_path / "snaps")
+    sid = uuid4()
+    store.put(sid, norm, b"x")  # must not raise ValueError
+    assert store.get(sid, norm) == b"x"

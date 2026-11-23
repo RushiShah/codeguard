@@ -1,5 +1,6 @@
 import io
 import struct
+import warnings
 import zipfile
 
 import pytest
@@ -84,10 +85,99 @@ def test_rejects_duplicate_normalized_paths():
         read_zip(buf.getvalue(), BIG, 10)
 
 
-def test_rejects_duplicate_after_normalization():
-    with pytest.warns(UserWarning):
-        data = make_zip([("a/b.py", b"1"), ("a/b.py", b"2")])
+def zip_with_names(names):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for n in names:
+            zi = zipfile.ZipInfo("placeholder")
+            zi.filename = n  # bypass ZipInfo's os.sep normalization
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                z.writestr(zi, b"x")
+    return buf.getvalue()
+
+
+BS = chr(92)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["a/b.py", "a" + BS + "b.py"],
+        ["./a.py", "a.py"],
+        ["A.py", "a.py"],
+        ["a.py", "A.PY"],
+        ["a", "a/b"],
+        ["a/b", "a"],
+        ["a/", "a"],
+        ["x/a", "x/a/b/c"],
+    ],
+)
+def test_rejects_colliding_paths(names):
     with pytest.raises(UnsafeArchive):
+        read_zip(zip_with_names(names), BIG, 10)
+
+
+@pytest.mark.parametrize("name", ["a.", "a ", "ab:c.py", "CON", "x/nul.txt", "a" + chr(1) + "b", "q?x"])
+def test_rejects_windows_unsafe_names(name):
+    with pytest.raises(UnsafeArchive):
+        read_zip(zip_with_names([name]), BIG, 10)
+
+
+def test_unsafe_entry_message_is_repr_escaped():
+    with pytest.raises(UnsafeArchive) as ei:
+        read_zip(zip_with_names(["bad" + chr(10) + "name" + chr(27) + "x/../y"]), BIG, 10)
+    msg = str(ei.value)
+    assert "bad" in msg and chr(10) not in msg and chr(27) not in msg
+
+
+def eocd_only_zip(total_entries, zip64):
+    """A tiny archive whose end-of-central-directory record claims total_entries."""
+    base = make_zip([("a.txt", b"1")])
+    body, eocd = base[:-22], base[-22:]
+    cd_size, cd_off = struct.unpack("<II", eocd[12:20])
+    if zip64:
+        rec_off = len(body)
+        z64 = struct.pack("<4sQHHIIQQQQ", bytes([0x50, 0x4B, 6, 6]), 44, 45, 45, 0, 0,
+                          total_entries, total_entries, cd_size, cd_off)
+        loc = struct.pack("<4sIQI", bytes([0x50, 0x4B, 6, 7]), 0, rec_off, 1)
+        end = struct.pack("<4sHHHHIIH", bytes([0x50, 0x4B, 5, 6]), 0, 0, 0xFFFF, 0xFFFF, cd_size, cd_off, 0)
+        return body + z64 + loc + end
+    end = struct.pack("<4sHHHHIIH", bytes([0x50, 0x4B, 5, 6]), 0, 0, total_entries, total_entries,
+                      cd_size, cd_off, 0)
+    return body + end
+
+
+def _no_parse(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("ZipFile must not be constructed")
+
+    monkeypatch.setattr(zipfile, "ZipFile", boom)
+
+
+def test_eocd_precheck_zip64_rejects_without_parsing(monkeypatch):
+    data = eocd_only_zip(300_000, zip64=True)
+    assert len(data) < 500
+    _no_parse(monkeypatch)
+    with pytest.raises(ZipTooManyEntries):
+        read_zip(data, BIG, 50_000)
+
+
+def test_eocd_precheck_classic_rejects_without_parsing(monkeypatch):
+    data = eocd_only_zip(60_000, zip64=False)
+    _no_parse(monkeypatch)
+    with pytest.raises(ZipTooManyEntries):
+        read_zip(data, BIG, 1000)
+
+
+def test_zip64_archive_under_limit_still_reads():
+    data = eocd_only_zip(1, zip64=True)
+    assert [f.path for f in read_zip(data, BIG, 10)] == ["a.txt"]
+
+
+def test_missing_eocd_raises_invalid_archive():
+    data = make_zip([("a.txt", b"1")])[:-22]
+    with pytest.raises(InvalidArchive):
         read_zip(data, BIG, 10)
 
 
@@ -147,8 +237,8 @@ def test_non_utf8_filename_does_not_crash():
 
 def test_encrypted_entry_raises_invalid_archive():
     data = bytearray(make_zip([("a.py", b"secret")]))
-    local = data.index(b"PK")
-    central = data.index(b"PK")
+    local = data.index(bytes([0x50, 0x4B, 3, 4]))
+    central = data.index(bytes([0x50, 0x4B, 1, 2]))
     data[local + 6] |= 0x1  # general-purpose flag bit 0 = encrypted
     data[central + 8] |= 0x1
     with pytest.raises(InvalidArchive):
