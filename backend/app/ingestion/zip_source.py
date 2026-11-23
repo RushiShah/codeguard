@@ -1,7 +1,6 @@
 import io
 import stat
 import struct
-import unicodedata
 import zipfile
 import zlib
 
@@ -12,6 +11,7 @@ from app.ingestion.errors import (
     ZipTooLarge,
     ZipTooManyEntries,
 )
+from app.ingestion.collisions import PathRegistry, show as _show
 from app.ingestion.paths import safe_path
 from app.ingestion.types import RawFile
 
@@ -30,13 +30,6 @@ _SIG_EOCD = bytes([0x50, 0x4B, 5, 6])
 _SIG_ZIP64_EOCD = bytes([0x50, 0x4B, 6, 6])
 _EOCD_LEN = 22
 _MAX_COMMENT = 0xFFFF
-_NAME_REPR_MAX = 200
-
-
-def _show(name: str) -> str:
-    r = repr(name)
-    return r if len(r) <= _NAME_REPR_MAX else r[:_NAME_REPR_MAX] + "..."
-
 
 _SIG_ZIP64_LOC = bytes([0x50, 0x4B, 6, 7])
 _SIG_CDIR = bytes([0x50, 0x4B, 1, 2])
@@ -125,8 +118,7 @@ def _read(zf: zipfile.ZipFile, max_bytes: int, max_entries: int) -> list[RawFile
         raise ZipTooLarge(f"declared uncompressed size exceeds {max_bytes} bytes")
 
     entries: list[tuple[str, zipfile.ZipInfo]] = []
-    file_keys: set[str] = set()
-    dir_keys: set[str] = set()  # directories, explicit or implied by a file's parents
+    registry = PathRegistry()
     for info in infos:
         is_dir = info.is_dir()
         path = safe_path(info.filename.rstrip("/") if is_dir else info.filename)
@@ -136,17 +128,9 @@ def _read(zf: zipfile.ZipFile, max_bytes: int, max_entries: int) -> list[RawFile
             raise UnsafeArchive(f"symlink entry not allowed: {_show(info.filename)}")
         if info.flag_bits & 0x1:
             raise InvalidArchive(f"encrypted entry not supported: {_show(info.filename)}")
-        key = unicodedata.normalize("NFC", path).casefold()
-        parts = key.split("/")
-        dir_keys.update("/".join(parts[:i]) for i in range(1, len(parts) if not is_dir else len(parts) + 1))
-        if not is_dir:
-            if key in file_keys:
-                raise UnsafeArchive(f"duplicate entry path: {_show(path)}")
-            file_keys.add(key)
+        registry.add(path, is_dir)
         entries.append((path, info))
-    clash = file_keys & dir_keys
-    if clash:
-        raise UnsafeArchive(f"file/directory path clash: {_show(sorted(clash)[0])}")
+    registry.check()
 
     # Strip a single common root folder, only when every entry lives under it.
     strip = 0
