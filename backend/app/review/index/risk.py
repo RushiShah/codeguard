@@ -24,6 +24,56 @@ class Risk:
     reasons: list[str]
 
 
+@dataclass(frozen=True)
+class Gaps:
+    """Parts of an analysis that could not be checked (counted by the caller).
+
+    Unanalyzed changed code files and renamed code files are derived by ``assess_risk``
+    from ``changes`` and ``parsed_paths``.
+    """
+
+    base_unavailable: int = 0  # base wanted but not fetchable or not parseable
+    base_skipped: int = 0  # base not fetched: max_base_files or rate limit
+    pr_files_truncated: bool = False  # revision.patches_truncated
+
+
+def _n(count: int, singular: str, plural: str) -> str:
+    return f"{count} {singular if count == 1 else plural}"
+
+
+def _is_code(path: str | None) -> bool:
+    return bool(path) and language_for(path) is not None
+
+
+def _gap_reasons(
+    gaps: Gaps, changes: list[FileChange], parsed_paths: set[str], with_unanalyzed: bool
+) -> list[str]:
+    out: list[str] = []
+    if gaps.base_unavailable:
+        files = _n(gaps.base_unavailable, "changed code file", "changed code files")
+        out.append(f"base version unavailable for {files}: deleted code can't be detected")
+    if gaps.base_skipped:
+        files = _n(gaps.base_skipped, "file", "files")
+        out.append(f"base check skipped for {files} (limit or rate limit)")
+    if with_unanalyzed:
+        missing = sum(1 for c in changes if _is_code(c.path) and c.path not in parsed_paths)
+        if missing:
+            files = _n(missing, "changed code file was", "changed code files were")
+            out.append(f"{files} not analyzed (size, limit or parse error)")
+    if gaps.pr_files_truncated:
+        out.append(
+            "PR file list or a patch was truncated: some changes may not have been analyzed"
+        )
+    renamed = sum(
+        1 for c in changes
+        if c.status == "renamed" and (_is_code(c.path) or _is_code(c.previous_path))
+    )
+    if renamed:
+        files = _n(renamed, "renamed code file", "renamed code files")
+        out.append(f"{files}: importers of the old path are not checked")
+    return out
+
+
 def _is_migration(path: str) -> bool:
     p = path.replace("\\", "/").lower()
     return (
@@ -64,10 +114,12 @@ def _medium(imp: Impact, s: Settings) -> bool:
     )
 
 
-def _finish(level: str, reasons: list[str], has_impacts: bool) -> Risk:
+def _finish(level: str, reasons: list[str], has_impacts: bool, gap_reasons: list[str]) -> Risk:
     if len(reasons) > MAX_REASONS:
         extra = len(reasons) - MAX_REASONS
         reasons = reasons[:MAX_REASONS] + [f"... and {extra} more"]
+    # Gap reasons go after the cap so a partial analysis always says so.
+    reasons = reasons + gap_reasons
     if has_impacts:
         reasons = reasons + [BEST_EFFORT]
     return Risk(level, reasons)
@@ -79,12 +131,19 @@ def assess_risk(
     changes: list[FileChange],
     parsed_paths: set[str],
     settings: Settings,
+    gaps: Gaps | None = None,
 ) -> Risk:
+    """Rule-based level. Any completeness gap turns a would-be ``low`` into ``unknown``;
+    ``medium`` and ``high`` are positive evidence and keep their level, with the gap
+    reasons appended."""
     has_impacts = bool(impacts)
+    gaps = gaps or Gaps()
+    gap_reasons = _gap_reasons(gaps, changes, parsed_paths, with_unanalyzed=True)
 
     high = [i for i in impacts if _high(i, settings)]
     if high:
-        return _finish("high", [_describe(i.symbol, i.caller_count) for i in high], has_impacts)
+        reasons = [_describe(i.symbol, i.caller_count) for i in high]
+        return _finish("high", reasons, has_impacts, gap_reasons)
 
     medium_reasons = []
     for i in impacts:
@@ -98,18 +157,37 @@ def assess_risk(
                 seen.add(p)
                 medium_reasons.append(f"migration file changed ({p})")
     if medium_reasons:
-        return _finish("medium", medium_reasons, has_impacts)
+        return _finish("medium", medium_reasons, has_impacts, gap_reasons)
 
-    code_paths = [c.path for c in changes if language_for(c.path) is not None]
+    code_paths = [c.path for c in changes if _is_code(c.path)]
     if code_paths and not any(p in parsed_paths for p in code_paths):
         reasons = [f"code file could not be analyzed ({p})" for p in code_paths]
-        return _finish("unknown", reasons, has_impacts)
+        # The per-file lines already name every unanalyzed file.
+        others = _gap_reasons(gaps, changes, parsed_paths, with_unanalyzed=False)
+        return _finish("unknown", reasons, has_impacts, others)
 
+    existing = [c for c in changed if c.change != "added"]
     if not code_paths:
-        reasons = ["no code files changed"]
+        if gaps.pr_files_truncated:
+            reasons = ["no code files among the changes that were analyzed"]
+        else:
+            reasons = ["no code files changed"]
+    elif not changed:
+        reasons = [
+            "no changed functions or classes detected "
+            "(top-level code, constants and imports are not tracked)"
+        ]
+    elif not existing:
+        reasons = [
+            "only new functions or classes detected "
+            "(top-level code, constants and imports are not tracked)"
+        ]
     elif not any(i.caller_count for i in impacts):
         reasons = ["no callers found for changed symbols"]
     else:
         total = sum(1 for i in impacts if i.caller_count)
-        reasons = [f"{total} changed symbols have callers, all below risk thresholds"]
-    return _finish("low", reasons, has_impacts)
+        if total == 1:
+            reasons = ["1 changed symbol has callers, below risk thresholds"]
+        else:
+            reasons = [f"{total} changed symbols have callers, all below risk thresholds"]
+    return _finish("unknown" if gap_reasons else "low", reasons, has_impacts, gap_reasons)

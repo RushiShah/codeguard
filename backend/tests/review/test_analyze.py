@@ -1,4 +1,5 @@
 import json
+import logging
 
 import pytest
 import sqlalchemy as sa
@@ -27,6 +28,7 @@ TOKEN = "ghp_ANALYZE_SECRET_9f3c71"
 LIB_BASE = b"def helper(x):\n    return x + 1\n\n\ndef other():\n    return 2\n"
 LIB_HEAD = b"def other():\n    return 2\n"
 APP = b"from lib import other\n\n\ndef run_app():\n    return helper(1)\n"
+BASE_GAP_1 = "base version unavailable for 1 changed code file: deleted code can't be detected"
 
 
 class FakeApi:
@@ -71,14 +73,14 @@ def ctx(session):
     return proj, pr
 
 
-def make_rev(session, store, ctx, head_files, changes, status="ready"):
+def make_rev(session, store, ctx, head_files, changes, status="ready", truncated=False):
     proj, pr = ctx
     snap = build_snapshot(
         session, store, proj, "pr:7", [RawFile(p, d) for p, d in head_files.items()]
     )
     rev = PullRequestRevision(
         organization_id=proj.organization_id, pull_request_id=pr.id, head_sha=HEAD,
-        base_sha=BASE, status=status, snapshot_id=snap.id,
+        base_sha=BASE, status=status, snapshot_id=snap.id, patches_truncated=truncated,
     )
     session.add(rev)
     session.flush()
@@ -181,7 +183,11 @@ def test_base_none_falls_back_to_ranges(session, store, ctx):
     run(session, store, rev, api)
     a = only(session, rev)
     assert [(c["qualname"], c["change"]) for c in a.changed_symbols] == [("two", "modified")]
+    # Final review I1a: an unavailable base is now counted and makes a would-be LOW unknown.
     assert a.stats["base_files_fetched"] == 0 and a.stats["base_files_skipped"] == 0
+    assert a.stats["base_files_unavailable"] == 1
+    assert a.risk_level == "unknown"
+    assert BASE_GAP_1 in a.risk_reasons
 
 
 def test_base_ingest_error_is_base_unavailable(session, store, ctx):
@@ -190,7 +196,117 @@ def test_base_ingest_error_is_base_unavailable(session, store, ctx):
     run(session, store, rev, FakeApi(error=GitHubNotFound("x")))
     a = only(session, rev)
     assert [(c["qualname"], c["change"]) for c in a.changed_symbols] == [("one", "modified")]
-    assert a.stats["base_files_fetched"] == 0
+    assert a.stats["base_files_fetched"] == 0 and a.stats["base_files_unavailable"] == 1
+    assert a.risk_level == "unknown" and BASE_GAP_1 in a.risk_reasons
+
+
+def test_base_parse_error_counts_as_unavailable(session, store, ctx):
+    head = b"def one():\n    return 1\n"
+    rev = make_rev(session, store, ctx, {"m.py": head}, [("m.py", "modified", [[1, 2]], None)])
+    run(session, store, rev, FakeApi({"m.py": b"def broken(:\n"}))
+    a = only(session, rev)
+    assert a.stats["base_files_fetched"] == 1 and a.stats["base_files_unavailable"] == 1
+    assert a.risk_level == "unknown" and BASE_GAP_1 in a.risk_reasons
+
+
+def test_complete_low_pr_is_low(session, store, ctx):
+    base = b"def one():\n    return 1\n"
+    head = b"def one():\n    return 2\n"
+    rev = make_rev(session, store, ctx, {"m.py": head}, [("m.py", "modified", [[2, 2]], None)])
+    run(session, store, rev, FakeApi({"m.py": base}))
+    a = only(session, rev)
+    assert a.risk_level == "low"
+    assert a.risk_reasons[0] == "no callers found for changed symbols"
+    assert a.stats["base_files_unavailable"] == 0 and a.stats["pr_files_truncated"] is False
+
+
+def test_unanalyzed_changed_file_in_mixed_pr_is_unknown(session, store, ctx):
+    good = b"def one():\n    return 1\n"
+    rev = make_rev(
+        session, store, ctx, {"m.py": good, "x.py": b"def broken(:\n"},
+        [("m.py", "modified", [[1, 2]], None), ("x.py", "modified", [[1, 1]], None)],
+    )
+    run(session, store, rev, FakeApi({"m.py": good, "x.py": b"def fine():\n    pass\n"}))
+    a = only(session, rev)
+    assert a.risk_level == "unknown"
+    assert "1 changed code file was not analyzed (size, limit or parse error)" in a.risk_reasons
+
+
+def test_truncated_pr_file_list_is_unknown(session, store, ctx):
+    base = b"def one():\n    return 1\n"
+    head = b"def one():\n    return 2\n"
+    rev = make_rev(
+        session, store, ctx, {"m.py": head}, [("m.py", "modified", [[2, 2]], None)],
+        truncated=True,
+    )
+    run(session, store, rev, FakeApi({"m.py": base}))
+    a = only(session, rev)
+    assert a.stats["pr_files_truncated"] is True
+    assert a.risk_level == "unknown"
+    assert any(r.startswith("PR file list or a patch was truncated") for r in a.risk_reasons)
+
+
+def test_renamed_code_file_without_callers_is_unknown(session, store, ctx):
+    body = b"def one():\n    return 1\n"
+    rev = make_rev(
+        session, store, ctx, {"new.py": body}, [("new.py", "renamed", [], "old.py")]
+    )
+    run(session, store, rev, FakeApi({"old.py": body}))
+    a = only(session, rev)
+    assert a.risk_level == "unknown"
+    assert "1 renamed code file: importers of the old path are not checked" in a.risk_reasons
+
+
+def test_delete_only_pr_without_callers_is_low(session, store, ctx):
+    rev = make_rev(
+        session, store, ctx, {"README.md": b"x\n"}, [("gone.py", "removed", [], None)]
+    )
+    run(session, store, rev, FakeApi({"gone.py": b"def gone_fn():\n    return 1\n"}))
+    a = only(session, rev)
+    assert [(c["qualname"], c["change"]) for c in a.changed_symbols] == [("gone_fn", "removed")]
+    assert a.risk_level == "low"
+    assert a.risk_reasons[0] == "no callers found for changed symbols"
+
+
+def test_top_level_only_change_does_not_claim_caller_check(session, store, ctx):
+    base = b"LIMIT = 1\n\n\ndef one():\n    return LIMIT\n"
+    head = b"LIMIT = 2\n\n\ndef one():\n    return LIMIT\n"
+    rev = make_rev(session, store, ctx, {"m.py": head}, [("m.py", "modified", [[1, 1]], None)])
+    run(session, store, rev, FakeApi({"m.py": base}))
+    a = only(session, rev)
+    assert a.changed_symbols == []
+    assert a.risk_level == "low"
+    assert a.risk_reasons == [
+        "no changed functions or classes detected "
+        "(top-level code, constants and imports are not tracked)"
+    ]
+
+
+def test_changed_file_indexed_first_under_file_limit(session, store, ctx):
+    base = b"def one():\n    return 1\n"
+    head = b"def one():\n    return 2\n"
+    rev = make_rev(
+        session, store, ctx, {"a.py": b"x = 1\n", "z.py": head},
+        [("z.py", "modified", [[2, 2]], None)],
+    )
+    run(session, store, rev, FakeApi({"z.py": base}), max_index_files=1)
+    a = only(session, rev)
+    assert a.stats["files_indexed"] == 1 and a.stats["files_skipped_limit"] == 1
+    assert [(c["qualname"], c["change"]) for c in a.changed_symbols] == [("one", "modified")]
+    assert a.risk_level == "low"
+
+
+def test_logs_duration_and_size_without_token(session, store, ctx, caplog):
+    rev = make_rev(
+        session, store, ctx, {"lib.py": LIB_HEAD, "app.py": APP},
+        [("lib.py", "modified", [[1, 2]], None)],
+    )
+    with caplog.at_level(logging.INFO, logger="app.review.analyze"):
+        run(session, store, rev, FakeApi({"lib.py": LIB_BASE}))
+    [msg] = [r.getMessage() for r in caplog.records if r.name == "app.review.analyze"]
+    assert str(rev.id) in msg and "files_indexed=2" in msg
+    assert f"bytes_read={len(LIB_HEAD) + len(APP)}" in msg and "duration=" in msg
+    assert TOKEN not in caplog.text and "helper" not in caplog.text
 
 
 def test_base_auth_error_propagates_and_stores_nothing(session, store, ctx):
@@ -214,6 +330,9 @@ def test_max_base_files_counts_skipped(session, store, ctx):
     assert [c[1] for c in api.calls] == ["a.py"]
     a = only(session, rev)
     assert a.stats["base_files_fetched"] == 1 and a.stats["base_files_skipped"] == 1
+    assert a.stats["base_files_unavailable"] == 0
+    assert a.risk_level == "unknown"
+    assert "base check skipped for 1 file (limit or rate limit)" in a.risk_reasons
 
 
 def test_added_and_unsupported_files_not_fetched(session, store, ctx):
@@ -241,6 +360,8 @@ def test_rate_limited_base_fetch_still_analyzes(session, store, ctx):
     assert a.status == "ready"
     assert a.stats["base_files_fetched"] == 0 and a.stats["base_files_skipped"] == 2
     assert {c["qualname"] for c in a.changed_symbols} == {"fa", "fb"}
+    assert a.risk_level == "unknown"
+    assert "base check skipped for 2 files (limit or rate limit)" in a.risk_reasons
 
 
 def test_rate_limited_after_first_fetch(session, store, ctx):

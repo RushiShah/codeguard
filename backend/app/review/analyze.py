@@ -5,9 +5,11 @@ inside one savepoint that replaces any previous RevisionAnalysis row for the rev
 failure leaves the previous row (or no row) untouched and the exception propagates for the
 job to retry. Base-file fetch problems are not failures: a per-file GitHub error makes that
 file's base unavailable (changed symbols fall back to diff ranges) and a rate limit stops
-further base fetching. An authentication error is not per-file and propagates. Every string stored is free of NUL and lone surrogates.
+further base fetching. Both are completeness gaps: they are counted in ``stats`` and passed
+to ``assess_risk``, which then never reports ``low``. An authentication error is not per-file and propagates. Every string stored is free of NUL and lone surrogates.
 """
 import logging
+import time
 from dataclasses import asdict
 
 from sqlalchemy import delete, select
@@ -31,7 +33,7 @@ from app.review.index.build import build_index
 from app.review.index.changes import FileChange, find_changed_symbols
 from app.review.index.extract import extract_file
 from app.review.index.languages import language_for
-from app.review.index.risk import assess_risk
+from app.review.index.risk import Gaps, assess_risk
 from app.review.index.types import FileIndex, clean_text
 
 log = logging.getLogger(__name__)
@@ -111,6 +113,7 @@ def analyze_revision(
     project = session.get(Project, pr.project_id)
     repo = project.github_repo
 
+    started = time.monotonic()
     nested = session.begin_nested()
     try:
         files = [
@@ -120,7 +123,6 @@ def analyze_revision(
                 .where(SnapshotFile.snapshot_id == snapshot_id)
             )
         ]
-        index = build_index(lambda p: store.get(snapshot_id, p), files, settings)
 
         pr_files = session.scalars(
             select(PullRequestFile)
@@ -134,6 +136,17 @@ def analyze_revision(
             for f in pr_files
         ]
 
+        bytes_read = 0
+
+        def read(path: str) -> bytes:
+            nonlocal bytes_read
+            data = store.get(snapshot_id, path)
+            bytes_read += len(data)
+            return data
+
+        head_paths = {c.path for c in changes if c.status != "removed"}
+        index = build_index(read, files, settings, priority=head_paths)
+
         base, fetched, skipped = _fetch_base(api, repo, revision.base_sha, changes, settings)
         changed = find_changed_symbols(index.files, base, changes)
         impacts = blast_radius(index, changed)
@@ -142,12 +155,27 @@ def analyze_revision(
             for c in changes
             if (fi := index.files.get(c.path)) is not None and not fi.parse_error
         }
-        risk = assess_risk(impacts, changed, changes, parsed_paths, settings)
+        # A deleted file is fully analyzed when its base parsed: its symbols come from base.
+        parsed_paths |= {
+            c.path
+            for c in changes
+            if c.status == "removed"
+            and (bfi := base.get(c.previous_path or c.path)) is not None
+            and not bfi.parse_error
+        }
+        unavailable = sum(1 for bfi in base.values() if bfi is None or bfi.parse_error)
+        truncated = bool(revision.patches_truncated)
+        gaps = Gaps(
+            base_unavailable=unavailable, base_skipped=skipped, pr_files_truncated=truncated
+        )
+        risk = assess_risk(impacts, changed, changes, parsed_paths, settings, gaps=gaps)
 
         stats: dict = asdict(index.stats)
         stats.update(
             base_files_fetched=fetched,
             base_files_skipped=skipped,
+            base_files_unavailable=unavailable,
+            pr_files_truncated=truncated,
             changed_symbols_total=len(changed),
             impacts_total=len(impacts),
         )
@@ -174,6 +202,13 @@ def analyze_revision(
         )
         session.flush()
         nested.commit()
+        # Counts and ids only: no repository text, no token.
+        log.info(
+            "analyze: revision %s done duration=%.2fs files_indexed=%d bytes_read=%d "
+            "base_files_fetched=%d",
+            revision.id, time.monotonic() - started, index.stats.files_indexed, bytes_read,
+            fetched,
+        )
     except BaseException:
         try:
             nested.rollback()
