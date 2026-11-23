@@ -168,8 +168,6 @@ def test_github_not_found_marks_failed_cleanly(session, store, rev):
     "exc,msg",
     [
         (GitHubAuthError("x"), "github: authentication failed"),
-        (GitHubRateLimited("x"), "github: rate limited"),
-        (GitHubUnavailable("x"), "github: unavailable"),
         (UnsafeArchive("x"), "archive: unsafe path"),
         (InvalidArchive("x"), "archive: invalid"),
     ],
@@ -205,9 +203,61 @@ def test_binary_file_has_no_ranges(session, store, rev):
     assert files_of(session, rev)["img.bin"].changed_ranges == []
 
 
+@pytest.mark.parametrize("exc", [GitHubRateLimited("x"), GitHubUnavailable("x")])
+def test_transient_errors_propagate_and_leave_pending(session, store, rev, exc):
+    with pytest.raises(type(exc)):
+        run(session, store, rev, FakeApi([cf("a.txt")]), Fetcher(error=exc))
+    session.refresh(rev)
+    assert rev.status == "pending" and rev.error is None and rev.snapshot_id is None
+    assert count(session, PullRequestFile) == 0 and count(session, Snapshot) == 0
+    assert store_empty(store)
+
+
+def test_ready_revision_rerun_is_noop(session, store, rev):
+    api = FakeApi([cf("a.txt")])
+    run(session, store, rev, api, Fetcher([RawFile("a.txt", b"a\nb\nc\nd\n")]))
+    sid = rev.snapshot_id
+    before = sorted(p.name for p in store.root.iterdir())
+    fetcher = Fetcher([RawFile("a.txt", b"zzz")])
+    run(session, store, rev, api, fetcher)
+    assert fetcher.calls == [] and rev.status == "ready" and rev.snapshot_id == sid
+    assert count(session, Snapshot) == 1
+    assert sorted(p.name for p in store.root.iterdir()) == before
+
+
+def test_ready_revision_not_wiped_by_failing_rerun(session, store, rev):
+    api = FakeApi([cf("a.txt")])
+    run(session, store, rev, api, Fetcher([RawFile("a.txt", b"a\nb\nc\nd\n")]))
+    sid = rev.snapshot_id
+    run(session, store, rev, api, Fetcher(error=GitHubNotFound("x")))
+    assert rev.status == "ready" and rev.snapshot_id == sid and rev.error is None
+    assert count(session, Snapshot) == 1 and len(files_of(session, rev)) == 1
+
+
+def test_poison_patches_become_unavailable(session, store, rev):
+    api = FakeApi([
+        cf("s.txt", patch="@@ -1 +1 @@\n+" + chr(0xD800) + "\n"),
+        cf("n.txt", patch="@@ -1 +1 @@\n+a" + chr(0) + "\n"),
+    ])
+    fx = Fetcher([RawFile("s.txt", b"1\n2\n"), RawFile("n.txt", b"1\n2\n3\n")])
+    run(session, store, rev, api, fx)
+    fs = files_of(session, rev)
+    for name, end in (("s.txt", 2), ("n.txt", 3)):
+        assert fs[name].patch is None and fs[name].patch_available is False
+        assert [tuple(r) for r in fs[name].changed_ranges] == [(1, end)]
+    assert rev.status == "ready" and rev.patches_truncated is True
+
+
+def test_nul_path_and_long_status_skipped(session, store, rev):
+    api = FakeApi([cf("a" + chr(0) + "b"), cf("c.txt", status="x" * 17), cf("ok.txt")])
+    run(session, store, rev, api, Fetcher([RawFile("ok.txt", b"a\nb\nc\nd\n")]))
+    assert set(files_of(session, rev)) == {"ok.txt"}
+    assert rev.status == "ready" and rev.files_total == 1 and rev.patches_truncated is True
+
+
 def test_snapshot_failure_after_files_listed_is_all_or_nothing(session, store, rev):
     api = FakeApi([cf("a.txt"), cf("b.txt")])
-    run(session, store, rev, api, Fetcher(error=GitHubUnavailable("boom")))
+    run(session, store, rev, api, Fetcher(error=GitHubNotFound("boom")))
     assert rev.status == "failed"
     assert count(session, PullRequestFile) == 0
     assert count(session, Snapshot) == 0

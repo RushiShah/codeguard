@@ -43,6 +43,9 @@ from app.review.github_api import GitHubApi
 log = logging.getLogger(__name__)
 
 _MAX_PATH = 1024
+_MAX_STATUS = 16
+_NUL = chr(0)
+_TRANSIENT = (GitHubRateLimited, GitHubUnavailable)
 _CATEGORIES: list[tuple[type[IngestError], str]] = [
     (GitHubAuthError, "github: authentication failed"),
     (GitHubNotFound, "github: not found"),
@@ -79,6 +82,11 @@ def ingest_revision(
     project = session.get(Project, pr.project_id)
     repo = project.github_repo
     snapshot_id = None
+
+    # Lock the row so concurrent/duplicate runs serialize; a ready revision is final.
+    session.refresh(revision, with_for_update=True)
+    if revision.status == "ready":
+        return
 
     nested = session.begin_nested()
     try:
@@ -120,7 +128,14 @@ def ingest_revision(
         seen: set[str] = set()
         total = 0
         for cf in changed:
-            if len(cf.path) > _MAX_PATH or (cf.previous_path and len(cf.previous_path) > _MAX_PATH):
+            if (
+                len(cf.path) > _MAX_PATH
+                or (cf.previous_path and len(cf.previous_path) > _MAX_PATH)
+                or _NUL in cf.path
+                or (cf.previous_path and _NUL in cf.previous_path)
+                or len(cf.status) > _MAX_STATUS
+                or _NUL in cf.status
+            ):
                 truncated = True
                 continue
             if cf.path in seen:
@@ -129,9 +144,14 @@ def ingest_revision(
             seen.add(cf.path)
 
             patch = cf.patch
-            if patch is not None and len(patch.encode("utf-8")) > settings.max_patch_bytes:
-                patch = None
-                truncated = True
+            if patch is not None:
+                try:
+                    too_big = len(patch.encode("utf-8")) > settings.max_patch_bytes
+                except UnicodeEncodeError:  # lone surrogate: cannot be stored
+                    too_big = True
+                if too_big or _NUL in patch:
+                    patch = None
+                    truncated = True
             available = patch is not None
             if available:
                 ranges = [list(r) for r in parse_patch(patch)]
@@ -167,8 +187,12 @@ def ingest_revision(
                 store.delete_snapshot(snapshot_id)
             except Exception:
                 log.warning("ingest cleanup: store delete failed for %s", snapshot_id, exc_info=True)
-        nested.rollback()
-        if not isinstance(exc, IngestError):
+        try:
+            nested.rollback()
+        except Exception:
+            log.warning("ingest cleanup: rollback failed", exc_info=True)
+        # Transient errors propagate (job retry); revision is back at its prior status.
+        if not isinstance(exc, IngestError) or isinstance(exc, _TRANSIENT):
             raise
         revision.status = "failed"
         revision.error = _category(exc)
