@@ -272,3 +272,11 @@ def test_cleanup_rollback_failure_does_not_mask_original(
         with pytest.raises(IntegrityError):
             build_snapshot(session, store, project, "r", [rf("a.py"), rf("a.py")])
     assert any("rollback boom" in (r.exc_text or "") for r in caplog.records)
+
+
+def test_builder_stores_detected_stack_for_laravel(session, store, project):
+    composer = b'{"require": {"laravel/framework": "^11"}}'
+    files = [rf("artisan", b"#!/usr/bin/env php"), rf("composer.json", composer),
+             rf("app/Models/User.php", b"<?php")]
+    snap = build_snapshot(session, store, project, "r", files)
+    assert snap.stack == {"ecosystems": ["php"], "frameworks": ["laravel"], "skipped_paths": []}
