@@ -82,3 +82,14 @@ def test_performance_large_patch():
     r = parse_patch(p)
     assert time.perf_counter() - t < 2
     assert len(r) == 100_000
+
+
+def test_oversized_header_integers_are_malformed():
+    big = "9" * 5000
+    assert parse_patch("@@ -1 +" + big + " @@\n+a") == []
+    assert parse_patch("@@ -1," + big + " +1 @@\n+a") == []
+
+
+def test_plus_minus_prefixed_content_counted():
+    p = "@@ -1,2 +1,2 @@\n-" + "-- old\n+" + "++ new\n ctx"
+    assert parse_patch(p) == [(1, 1)]

@@ -3,7 +3,7 @@
 import re
 
 # Linear, non-backtracking: fixed literals and digit runs only.
-_HUNK_RE = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_HUNK_RE = re.compile(r"@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@")
 
 
 def parse_patch(patch: str | None, line_count: int | None = None) -> list[tuple[int, int]]:
