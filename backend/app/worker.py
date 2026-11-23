@@ -1,0 +1,300 @@
+"""Review worker: schedules project polls and runs queued jobs (``python -m app.worker``).
+
+Job lifecycle (``run_one``): claim in one short committed transaction (so other workers see
+the job running), run the handler in a fresh transaction, then complete or record the failure.
+A slow worker can lose its lease (``claim_next`` re-claims stale ``running`` jobs), so before
+completing or failing we re-lock the row and only act if it is still ``running`` with the
+``locked_at``/``attempts`` we claimed it with; otherwise the handler's work is rolled back
+and the job is left alone.
+
+Logs are one line per job (kind, id, outcome). Error text stored on a job is a fixed
+category string or the exception class name, never exception text, tracebacks or the token.
+"""
+import logging
+import signal
+import threading
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.config import Settings, get_settings
+from app.db import get_sessionmaker
+from app.ingestion.errors import IngestError
+from app.ingestion.github_source import (
+    GitHubAuthError,
+    GitHubNotFound,
+    GitHubRateLimited,
+    GitHubUnavailable,
+    fetch_repo,
+)
+from app.ingestion.store import LocalSnapshotStore, SnapshotStore
+from app.models import Job, Project, PullRequestRevision
+from app.review.github_api import GitHubApi
+from app.review.ingest import ingest_revision
+from app.review.jobs import claim_next, complete, enqueue, fail
+from app.review.poller import poll_project
+
+log = logging.getLogger(__name__)
+
+POLL_SLEEP_S = 5
+MAX_BACKOFF_S = 900
+
+
+class _TokenNotConfigured(Exception):
+    pass
+
+
+class _UnknownKind(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class _Claim:
+    id: uuid.UUID
+    kind: str
+    payload: dict
+    locked_at: datetime
+    attempts: int
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _preflight(settings: Settings) -> int:
+    if not (settings.github_token or "").strip():
+        log.error("GITHUB_TOKEN is not set; the review worker cannot start")
+        return 2
+    return 0
+
+
+def schedule_polls(session: Session, *, now: datetime | None = None) -> int:
+    """Enqueue a poll job per due project (flushes only; the caller commits)."""
+    now = now or _utcnow()
+    cutoff = now - timedelta(seconds=get_settings().poll_interval_seconds)
+    projects = session.scalars(
+        select(Project)
+        .where(
+            Project.source_type == "github",
+            Project.review_enabled.is_(True),
+            Project.github_repo.is_not(None),
+            (Project.last_polled_at.is_(None)) | (Project.last_polled_at < cutoff),
+        )
+        .order_by(Project.created_at, Project.id)
+    ).all()
+    count = 0
+    for project in projects:
+        job = enqueue(
+            session, "poll_project", str(project.id), {"project_id": str(project.id)}
+        )
+        if job is not None:
+            count += 1
+    return count
+
+
+# ---- handlers: return the id of a snapshot they created (for commit-failure cleanup) ----
+
+def _uuid(value: object) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(str(value))
+    except ValueError:
+        return None
+
+
+def _with_api(make_api, token: str, work: Callable[[GitHubApi], None]) -> None:
+    api = make_api(token)
+    try:
+        work(api)
+    finally:
+        close = getattr(api, "close", None)
+        if close:
+            close()
+
+
+def _handle_poll(session, claim, store, make_api, fetcher, token, settings):
+    pid = _uuid(claim.payload.get("project_id"))
+    project = session.get(Project, pid) if pid else None
+    if project is None or not project.review_enabled or not project.github_repo:
+        return None  # nothing to do; not an error
+    _with_api(make_api, token, lambda api: poll_project(session, project, api))
+    return None
+
+
+def _handle_ingest(session, claim, store, make_api, fetcher, token, settings):
+    rid = _uuid(claim.payload.get("revision_id"))
+    revision = session.get(PullRequestRevision, rid) if rid else None
+    if revision is None:
+        return None
+    was_ready = revision.status == "ready"
+    _with_api(
+        make_api,
+        token,
+        lambda api: ingest_revision(session, store, revision, api, fetcher, token, settings),
+    )
+    return None if was_ready else revision.snapshot_id
+
+
+_HANDLERS = {"poll_project": _handle_poll, "ingest_revision": _handle_ingest}
+
+
+# ---- failure classification ----
+
+def _classify(exc: Exception) -> tuple[str, str, bool]:
+    """Return (job error, revision error, final) using fixed strings only."""
+    if isinstance(exc, GitHubAuthError):
+        return "github: authentication failed", "github: authentication failed", True
+    if isinstance(exc, _TokenNotConfigured):
+        return "github token not configured", "ingest: failed", True
+    if isinstance(exc, _UnknownKind):
+        return "unknown job kind", "ingest: failed", True
+    if isinstance(exc, GitHubRateLimited):
+        return "github: rate limited", "github: rate limited", False
+    if isinstance(exc, GitHubUnavailable):
+        return "github: unavailable", "github: unavailable", False
+    if isinstance(exc, GitHubNotFound):
+        return "github: not found", "github: not found", False
+    if isinstance(exc, IngestError):
+        return "ingest: failed", "ingest: failed", False
+    return type(exc).__name__, "ingest: failed", False
+
+
+def _lock_lease(session: Session, claim: _Claim) -> Job | None:
+    job = session.get(Job, claim.id, with_for_update=True, populate_existing=True)
+    if (
+        job is None
+        or job.status != "running"
+        or job.locked_at != claim.locked_at
+        or job.attempts != claim.attempts
+    ):
+        return None
+    return job
+
+
+def _delete_snapshot(store: SnapshotStore, snapshot_id: uuid.UUID | None) -> None:
+    if snapshot_id is None:
+        return
+    try:
+        store.delete_snapshot(snapshot_id)
+    except Exception:
+        log.warning("cleanup failed for snapshot %s", snapshot_id)
+
+
+def _record_failure(session_factory, claim: _Claim, exc: Exception) -> str:
+    job_error, revision_error, final = _classify(exc)
+    with session_factory() as session:
+        try:
+            job = _lock_lease(session, claim)
+            if job is None:
+                session.rollback()
+                return "lease lost"
+            if final:
+                # fail() retries while attempts < max_attempts; exhaust them so it ends failed.
+                job.max_attempts = job.attempts
+            fail(
+                session, job, job_error,
+                retry_in_s=min(60 * 2**job.attempts, MAX_BACKOFF_S),
+            )
+            if job.status == "failed" and claim.kind == "ingest_revision":
+                rid = _uuid(claim.payload.get("revision_id"))
+                revision = (
+                    session.get(PullRequestRevision, rid, with_for_update=True) if rid else None
+                )
+                if revision is not None and revision.status != "ready":
+                    revision.status = "failed"
+                    revision.error = revision_error
+                    revision.snapshot_id = None
+            session.commit()
+            return f"{job.status} ({job_error})"
+        except BaseException:
+            session.rollback()
+            raise
+
+
+def run_one(
+    session_factory: sessionmaker[Session],
+    store: SnapshotStore,
+    make_api: Callable[[str], GitHubApi],
+    fetcher,
+    *,
+    now: datetime | None = None,
+    settings: Settings | None = None,
+) -> bool:
+    settings = settings or get_settings()
+    with session_factory() as session:
+        job = claim_next(session, now=now)
+        if job is None:
+            session.rollback()
+            return False
+        claim = _Claim(job.id, job.kind, dict(job.payload or {}), job.locked_at, job.attempts)
+        session.commit()  # make the claim visible to other workers
+
+    try:
+        outcome = _run_handler(session_factory, store, make_api, fetcher, claim, settings)
+    except Exception as exc:
+        outcome = _record_failure(session_factory, claim, exc)
+    log.info("job kind=%s id=%s outcome=%s", claim.kind, claim.id, outcome)
+    return True
+
+
+def _run_handler(session_factory, store, make_api, fetcher, claim: _Claim, settings) -> str:
+    handler = _HANDLERS.get(claim.kind)
+    if handler is None:
+        raise _UnknownKind()
+    token = (settings.github_token or "").strip()
+    if not token:
+        raise _TokenNotConfigured()
+    snapshot_id = None
+    with session_factory() as session:
+        try:
+            snapshot_id = handler(session, claim, store, make_api, fetcher, token, settings)
+            job = _lock_lease(session, claim)
+            if job is None:
+                session.rollback()
+                _delete_snapshot(store, snapshot_id)
+                return "lease lost, work discarded"
+            complete(session, job)
+            session.commit()
+        except BaseException:
+            session.rollback()
+            _delete_snapshot(store, snapshot_id)
+            raise
+    return "done"
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    settings = get_settings()
+    code = _preflight(settings)
+    if code:
+        return code
+
+    store = LocalSnapshotStore(Path(settings.snapshot_dir))
+    factory = get_sessionmaker()
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+
+    log.info("review worker started")
+    while not stop.is_set():
+        try:
+            with factory() as session:
+                scheduled = schedule_polls(session)
+                session.commit()
+            if scheduled:
+                log.info("scheduled %d poll job(s)", scheduled)
+            while not stop.is_set() and run_one(factory, store, GitHubApi, fetch_repo, settings=settings):
+                pass
+        except Exception as exc:
+            log.error("worker loop error: %s", type(exc).__name__)
+        stop.wait(POLL_SLEEP_S)
+    log.info("review worker stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
