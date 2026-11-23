@@ -1,0 +1,64 @@
+import os
+
+import pytest
+import sqlalchemy as sa
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+TEST_DATABASE_URL = os.environ.get(
+    "TEST_DATABASE_URL",
+    "postgresql+psycopg://codeguard:codeguard@127.0.0.1:5433/codeguard_test",
+)
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+# The TestClient sends Host: testserver; production defaults deliberately exclude it.
+os.environ["ALLOWED_HOSTS"] = '["127.0.0.1", "localhost", "testserver"]'
+
+from app.config import get_settings  # noqa: E402
+from app.db import Base, get_session  # noqa: E402
+from app.main import app  # noqa: E402
+
+
+def _ensure_database(url: str) -> None:
+    u = sa.engine.make_url(url)
+    admin = sa.create_engine(u.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    with admin.connect() as c:
+        exists = c.execute(
+            sa.text("select 1 from pg_database where datname=:n"), {"n": u.database}
+        ).scalar()
+        if not exists:
+            c.execute(sa.text(f'create database "{u.database}"'))
+    admin.dispose()
+
+
+@pytest.fixture(scope="session")
+def engine():
+    get_settings.cache_clear()
+    _ensure_database(TEST_DATABASE_URL)
+    eng = sa.create_engine(TEST_DATABASE_URL)
+    # Never trust a persistent test DB's schema: rebuild it from the models each session.
+    Base.metadata.drop_all(eng)
+    Base.metadata.create_all(eng)
+    yield eng
+    eng.dispose()
+
+
+@pytest.fixture
+def session(engine):
+    conn = engine.connect()
+    trans = conn.begin()
+    s = Session(bind=conn, join_transaction_mode="create_savepoint")
+    yield s
+    s.close()
+    trans.rollback()
+    conn.close()
+
+
+@pytest.fixture
+def client(session):
+    def _override():
+        yield session
+
+    app.dependency_overrides[get_session] = _override
+    with TestClient(app) as c:
+        yield c
+    app.dependency_overrides.clear()
