@@ -59,36 +59,64 @@ def _argv(spec: ContainerSpec, settings: Settings, name: str) -> list[str]:
     ]
 
 
-def _kill_container(settings: Settings, name: str, popen) -> None:
-    """Best-effort ``docker kill <name>``; every error is ignored."""
+def _docker_best_effort(settings: Settings, popen, args: list[str]) -> None:
+    """Run ``docker <args>`` with a bounded wait; every error is swallowed.
+
+    If the wait times out the helper process is killed and reaped (bounded) so it
+    never lingers as a zombie.
+    """
     try:
-        killer = popen(
-            [settings.docker_bin, "kill", name],
+        helper = popen(
+            [settings.docker_bin, *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except Exception:
         return
     try:
-        killer.wait(timeout=_KILL_WAIT_SECONDS)
-    except (OSError, subprocess.SubprocessError):
-        try:
-            killer.kill()
-        except OSError:
-            pass
+        helper.wait(timeout=_KILL_WAIT_SECONDS)
+        return
+    except Exception:
+        pass
+    try:
+        helper.kill()
+    except Exception:
+        pass
+    try:
+        helper.wait(timeout=_REAP_SECONDS)
+    except Exception:
+        pass
 
 
 def _stop(proc) -> None:
-    """Kill the local docker CLI process and reap it (best effort)."""
+    """Kill the local docker CLI process and reap it (best effort, bounded)."""
     try:
         proc.kill()
-    except OSError:
+    except Exception:
         pass
     try:
         proc.wait(timeout=_REAP_SECONDS)
-    except (OSError, subprocess.SubprocessError):
+    except Exception:
         pass
+
+
+def _cleanup(settings: Settings, name: str, popen, proc) -> None:
+    """Abnormal-exit teardown: never leave the container behind.
+
+    The docker CLI is killed first so it cannot go on to create or start the container;
+    then ``docker kill`` stops it and ``docker rm -f`` removes it even if the kill failed
+    or raced a container still in ``created``. Killing only the CLI does not stop a
+    container, hence both daemon-side steps. Each step runs even if an earlier one is
+    interrupted (e.g. a second KeyboardInterrupt).
+    """
+    try:
+        _stop(proc)
+    finally:
+        try:
+            _docker_best_effort(settings, popen, ["kill", name])
+        finally:
+            _docker_best_effort(settings, popen, ["rm", "-f", name])
 
 
 def run_container(
@@ -116,6 +144,7 @@ def run_container(
     cap = settings.tool_max_output_bytes
     chunks: list[bytes] = []
     overflow = threading.Event()
+    read_error = threading.Event()
     done = threading.Event()
 
     def read_stdout() -> None:
@@ -130,55 +159,59 @@ def run_container(
                     overflow.set()
                     return
                 chunks.append(chunk)
-        except (OSError, ValueError):
-            return
+        except Exception:
+            read_error.set()
         finally:
             done.set()
 
-    reader = threading.Thread(target=read_stdout, name=f"{name}-stdout", daemon=True)
-    reader.start()
-
     deadline = start + settings.tool_timeout_seconds
     status = None
+    # Anything other than a clean, fully-read exit tears the container down: timeout,
+    # output cap, reader failure, and any exception (including KeyboardInterrupt).
+    abnormal = True
+    reader = threading.Thread(target=read_stdout, name=f"{name}-stdout", daemon=True)
     try:
+        reader.start()
         while True:
             if overflow.is_set():
                 status = "output_too_large"
+                break
+            if read_error.is_set():
+                status = "failed"
                 break
             if proc.poll() is not None:
                 break
             if time.monotonic() >= deadline:
                 status = "timeout"
                 break
-            done.wait(_POLL_SECONDS)
-            if done.is_set() and not overflow.is_set():
-                # stdout closed: the process is exiting; wait for it within the deadline.
+            if done.wait(_POLL_SECONDS) and not overflow.is_set() and not read_error.is_set():
+                # stdout hit EOF: the process is exiting; wait for it within the deadline.
                 try:
                     proc.wait(timeout=max(0.0, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     status = "timeout"
-                    break
                 break
+        if status is None:
+            reader.join(_JOIN_SECONDS)
+            if overflow.is_set():
+                status = "output_too_large"
+            elif read_error.is_set() or reader.is_alive():
+                status = "failed"
+            else:
+                abnormal = False
     finally:
-        if status is not None:
-            _kill_container(settings, name, popen)
-            _stop(proc)
-        reader.join(_JOIN_SECONDS)
+        if abnormal:
+            _cleanup(settings, name, popen, proc)
+        if reader.ident is not None:
+            reader.join(_JOIN_SECONDS)
         try:
             proc.stdout.close()
-        except (OSError, ValueError):
+        except Exception:
             pass
 
-    if status is None and overflow.is_set():
-        status = "output_too_large"
-        _kill_container(settings, name, popen)
     if status is not None:
         logger.debug("tool container %s: %s", name, status)
         return result(status, None)
-    if reader.is_alive():
-        _stop(proc)
-        logger.debug("tool container %s: stdout reader did not finish", name)
-        return result("failed", proc.returncode)
 
     code = proc.returncode
     logger.debug("tool container exited with code %s", code)

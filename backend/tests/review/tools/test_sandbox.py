@@ -77,7 +77,7 @@ class FakePopen:
 
     def __call__(self, argv, **kwargs):
         self.calls.append((list(argv), kwargs))
-        if argv[1] == "kill":
+        if argv[1] in ("kill", "rm"):
             if self.run_proc is not None:
                 self.run_proc.killed.set()
             return FakeProc(argv, kwargs, code=0)
@@ -91,6 +91,30 @@ class FakePopen:
     @property
     def kill_argvs(self):
         return [argv for argv, _ in self.calls if argv[1] == "kill"]
+
+    @property
+    def rm_argvs(self):
+        return [argv for argv, _ in self.calls if argv[1] == "rm"]
+
+    @property
+    def cleanup_argvs(self):
+        return [argv for argv, _ in self.calls if argv[1] in ("kill", "rm")]
+
+
+class HangingKiller:
+    """A cleanup process whose first bounded wait times out."""
+
+    def __init__(self):
+        self.events = []
+
+    def wait(self, timeout=None):
+        self.events.append(("wait", timeout))
+        if len(self.events) == 1:
+            raise subprocess.TimeoutExpired("docker", timeout)
+        return -9
+
+    def kill(self):
+        self.events.append(("kill", None))
 
 
 def spec(tmp_path, rules=True, args=("--json", "/src")):
@@ -180,7 +204,9 @@ def test_success_returns_raw_stdout_and_tool_exit_code(tmp_path):
     assert result.exit_code == 1
     assert result.stdout == b'{"results": [1, 2]}'
     assert result.duration_ms >= 0
-    assert fake.kill_argvs == []
+    # Normal completion: no docker kill, no docker rm -f, no CLI kill.
+    assert fake.cleanup_argvs == []
+    assert fake.run_proc.kill_calls == 0
 
 
 def test_docker_binary_missing_is_unavailable(tmp_path):
@@ -238,8 +264,8 @@ def test_never_exiting_container_times_out_and_is_killed(tmp_path):
     assert result.status == "timeout"
     assert result.stdout == b""
     name = fake.run_argv[4]
-    assert fake.kill_argvs == [["dk", "kill", name]]
-    assert fake.run_proc.killed.is_set()
+    assert fake.cleanup_argvs == [["dk", "kill", name], ["dk", "rm", "-f", name]]
+    assert fake.run_proc.kill_calls >= 1
     assert result.duration_ms >= 1000
 
 
@@ -249,8 +275,8 @@ def test_output_over_cap_is_output_too_large_and_killed(tmp_path):
     assert result.status == "output_too_large"
     assert result.stdout == b""
     name = fake.run_argv[4]
-    assert fake.kill_argvs == [["docker", "kill", name]]
-    assert fake.run_proc.killed.is_set()
+    assert fake.cleanup_argvs == [["docker", "kill", name], ["docker", "rm", "-f", name]]
+    assert fake.run_proc.kill_calls >= 1
 
 
 def test_output_exactly_at_cap_is_ok(tmp_path):
@@ -272,7 +298,97 @@ def test_kill_failure_is_ignored(tmp_path):
     fake = BrokenKill(exits=False, tail="flood")
     result = run_container(spec(tmp_path), make_settings(tool_max_output_bytes=1024), popen=fake)
     assert result.status == "output_too_large"
-    assert len(fake.kill_argvs) == 1
+    name = fake.run_argv[4]
+    # docker kill raised; docker rm -f is still attempted for the same container.
+    assert fake.cleanup_argvs == [["docker", "kill", name], ["docker", "rm", "-f", name]]
+
+
+def test_kill_timeout_is_followed_by_kill_and_reap_then_rm(tmp_path):
+    killers = []
+
+    class SlowKill(FakePopen):
+        def __call__(self, argv, **kwargs):
+            if argv[1] in ("kill", "rm"):
+                self.calls.append((list(argv), kwargs))
+                self.run_proc.killed.set()
+                killer = HangingKiller()
+                killers.append(killer)
+                return killer
+            return super().__call__(argv, **kwargs)
+
+    fake = SlowKill(exits=False, tail="flood")
+    result = run_container(spec(tmp_path), make_settings(tool_max_output_bytes=1024), popen=fake)
+    assert result.status == "output_too_large"
+    name = fake.run_argv[4]
+    assert fake.cleanup_argvs == [["docker", "kill", name], ["docker", "rm", "-f", name]]
+    assert len(killers) == 2
+    for killer in killers:
+        kinds = [kind for kind, _ in killer.events]
+        assert kinds == ["wait", "kill", "wait"]
+        # Every wait is bounded.
+        assert all(t is not None and t > 0 for kind, t in killer.events if kind == "wait")
+
+
+def test_exception_in_poll_loop_cleans_up_and_propagates(tmp_path):
+    class Boom(RuntimeError):
+        pass
+
+    class ExplodingPoll(FakePopen):
+        def __call__(self, argv, **kwargs):
+            proc = super().__call__(argv, **kwargs)
+            if argv[1] == "run":
+                def poll():
+                    raise Boom("poll broke")
+                proc.poll = poll
+            return proc
+
+    fake = ExplodingPoll(exits=False, tail="block")
+    with pytest.raises(Boom):
+        run_container(spec(tmp_path), make_settings(docker_bin="dk"), popen=fake)
+    name = fake.run_argv[4]
+    assert fake.cleanup_argvs == [["dk", "kill", name], ["dk", "rm", "-f", name]]
+    assert fake.run_proc.kill_calls >= 1
+    assert fake.run_proc.stdout.closed
+
+
+def test_keyboard_interrupt_in_loop_cleans_up_and_propagates(tmp_path):
+    class InterruptingPoll(FakePopen):
+        def __call__(self, argv, **kwargs):
+            proc = super().__call__(argv, **kwargs)
+            if argv[1] == "run":
+                def poll():
+                    raise KeyboardInterrupt
+                proc.poll = poll
+            return proc
+
+    fake = InterruptingPoll(exits=False, tail="block")
+    with pytest.raises(KeyboardInterrupt):
+        run_container(spec(tmp_path), make_settings(), popen=fake)
+    name = fake.run_argv[4]
+    assert fake.cleanup_argvs == [["docker", "kill", name], ["docker", "rm", "-f", name]]
+    assert fake.run_proc.kill_calls >= 1
+
+
+def test_reader_oserror_mid_stream_is_failed(tmp_path):
+    class BrokenStream(FakeStream):
+        def read(self, n=-1):
+            if self.chunks:
+                return self.chunks.pop(0)
+            raise OSError("pipe broke")
+
+    class BrokenRead(FakePopen):
+        def __call__(self, argv, **kwargs):
+            proc = super().__call__(argv, **kwargs)
+            if argv[1] == "run":
+                proc.stdout = BrokenStream(proc, [b'{"partial": '], "eof")
+            return proc
+
+    fake = BrokenRead(code=0)
+    result = run_container(spec(tmp_path), make_settings(), popen=fake)
+    assert result.status == "failed"
+    assert result.stdout == b""
+    name = fake.run_argv[4]
+    assert fake.cleanup_argvs == [["docker", "kill", name], ["docker", "rm", "-f", name]]
 
 
 def test_no_reader_threads_left_behind(tmp_path):
