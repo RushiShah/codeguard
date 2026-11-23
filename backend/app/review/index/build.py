@@ -57,7 +57,11 @@ def build_index(
 ) -> CodeIndex:
     index = CodeIndex()
     stats = index.stats
+    seen: set[str] = set()
     for path, size, is_binary in sorted(files, key=lambda f: f[0]):
+        if path in seen:
+            continue
+        seen.add(path)
         if is_binary or language_for(path) is None:
             continue
         if stats.files_indexed >= settings.max_index_files:
@@ -68,7 +72,7 @@ def build_index(
             continue
         try:
             data = read(path)
-        except OSError:
+        except Exception:
             stats.files_unreadable += 1
             continue
         if len(data) > settings.max_index_file_bytes:

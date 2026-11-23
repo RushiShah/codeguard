@@ -167,3 +167,22 @@ def test_lookups_across_files():
     test_refs = idx.test_references_to("target")
     assert [r.path for r in test_refs] == ["tests/test_a.py"]
     assert idx.references_to("nothing") == []
+
+
+def test_duplicate_paths_deduped():
+    entries = [("a.py", 6, False), ("a.py", 6, False), ("b.py", 6, False)]
+    idx = build_index(lambda p: b"x = 1\n", entries, settings(max_index_files=2))
+    assert sorted(idx.files) == ["a.py", "b.py"]
+    assert idx.stats.files_indexed == 2
+    assert idx.stats.files_skipped_limit == 0
+
+
+def test_read_any_exception_is_unreadable():
+    def read(path):
+        if path == "bad.py":
+            raise ValueError("boom")
+        return b"x = 1\n"
+
+    idx = build_index(read, [("bad.py", 1, False), ("good.py", 6, False)], settings())
+    assert list(idx.files) == ["good.py"]
+    assert idx.stats.files_unreadable == 1
