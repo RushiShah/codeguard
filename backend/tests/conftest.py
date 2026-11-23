@@ -10,6 +10,8 @@ TEST_DATABASE_URL = os.environ.get(
     "postgresql+psycopg://codeguard:codeguard@127.0.0.1:5433/codeguard_test",
 )
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+# The TestClient sends Host: testserver; production defaults deliberately exclude it.
+os.environ["ALLOWED_HOSTS"] = '["127.0.0.1", "localhost", "testserver"]'
 
 from app.config import get_settings  # noqa: E402
 from app.db import Base, get_session  # noqa: E402
@@ -33,6 +35,8 @@ def engine():
     get_settings.cache_clear()
     _ensure_database(TEST_DATABASE_URL)
     eng = sa.create_engine(TEST_DATABASE_URL)
+    # Never trust a persistent test DB's schema: rebuild it from the models each session.
+    Base.metadata.drop_all(eng)
     Base.metadata.create_all(eng)
     yield eng
     eng.dispose()

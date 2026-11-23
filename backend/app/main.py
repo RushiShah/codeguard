@@ -1,6 +1,7 @@
 import re
 
 from fastapi import FastAPI, HTTPException
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -8,7 +9,7 @@ from app.api.projects import UPLOAD_OVERHEAD
 from app.api.projects import router as projects_router
 from app.auth import AuthError, authenticate
 from app.auth import router as auth_router
-from app.config import get_settings
+from app.config import Settings, get_settings
 
 # Mirrors the router's `/projects/{project_id}/snapshots/zip` (any single non-empty segment, since
 # the handler's UUID parsing is stricter than the router), plus the redirect_slashes variant.
@@ -81,12 +82,25 @@ class UploadSizeGate:
         )
 
 
-app = FastAPI(title="AI CodeGuard")
-app.add_middleware(UploadSizeGate)
-app.include_router(auth_router)
-app.include_router(projects_router)
+def create_app(settings: Settings) -> FastAPI:
+    app = FastAPI(
+        title="AI CodeGuard",
+        docs_url="/docs" if settings.enable_docs else None,
+        redoc_url="/redoc" if settings.enable_docs else None,
+        openapi_url="/openapi.json" if settings.enable_docs else None,
+    )
+    app.add_middleware(UploadSizeGate)
+    # Added last so it is the OUTERMOST middleware: the Host check runs before the upload
+    # gate can authenticate or read anything.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
+    app.include_router(auth_router)
+    app.include_router(projects_router)
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    return app
 
 
-@app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+app = create_app(get_settings())
