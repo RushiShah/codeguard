@@ -11,6 +11,11 @@ def show(name: str) -> str:
     return r if len(r) <= _NAME_REPR_MAX else r[:_NAME_REPR_MAX] + "..."
 
 
+def path_key(path: str) -> str:
+    """Collision key shared by readers and the snapshot builder (NFC + casefold)."""
+    return unicodedata.normalize("NFC", path).casefold()
+
+
 class PathRegistry:
     """Detects duplicate and colliding archive paths (NFC + casefold key).
 
@@ -23,7 +28,7 @@ class PathRegistry:
         self._dirs: set[str] = set()
 
     def add(self, path: str, is_dir: bool) -> None:
-        key = unicodedata.normalize("NFC", path).casefold()
+        key = path_key(path)
         parts = key.split("/")
         self._dirs.update("/".join(parts[:i]) for i in range(1, len(parts) if not is_dir else len(parts) + 1))
         if not is_dir:

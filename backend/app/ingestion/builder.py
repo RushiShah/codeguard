@@ -1,9 +1,11 @@
 import hashlib
+import logging
 import uuid
 
 from sqlalchemy.orm import Session
 
 from app.analysis.stack import detect_stack
+from app.ingestion.collisions import path_key
 from app.ingestion.store import SnapshotStore
 from app.ingestion.types import RawFile
 from app.models import Project, Snapshot, SnapshotFile
@@ -12,6 +14,7 @@ IGNORED_DIRS = frozenset(
     {".git", "node_modules", "vendor", ".dart_tool", "build", "dist", "__pycache__"}
 )
 _BINARY_WINDOW = 8192
+log = logging.getLogger(__name__)
 
 
 def _is_ignored(path: str) -> bool:
@@ -19,11 +22,14 @@ def _is_ignored(path: str) -> bool:
 
 
 def _check_duplicates(files: list[RawFile]) -> None:
+    """Precondition: readers already reject colliding names (NFC + casefold key);
+    this cheap re-check is defense in depth and runs before any store write."""
     seen: set[str] = set()
     for f in files:
-        if f.path in seen:
+        key = path_key(f.path)
+        if key in seen:
             raise ValueError("duplicate path")
-        seen.add(f.path)
+        seen.add(key)
 
 
 def build_snapshot(
@@ -63,6 +69,8 @@ def build_snapshot(
         session.flush()
 
         for f in files:
+            # Deliberately before store path validation: entries under ignored dirs are
+            # dropped silently, even when the path is also unsafe.
             if _is_ignored(f.path):
                 continue
             try:
@@ -92,9 +100,14 @@ def build_snapshot(
         session.flush()
         nested.commit()
     except BaseException:
+        # Cleanup must never mask the original exception.
         try:
             store.delete_snapshot(snapshot_id)
-        finally:
+        except Exception:
+            log.warning("snapshot cleanup: store delete failed for %s", snapshot_id, exc_info=True)
+        try:
             nested.rollback()
+        except Exception:
+            log.warning("snapshot cleanup: rollback failed for %s", snapshot_id, exc_info=True)
         raise
     return snapshot

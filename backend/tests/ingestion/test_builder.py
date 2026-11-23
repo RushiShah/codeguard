@@ -207,3 +207,68 @@ def test_unique_violation_rolls_back_cleanly(session, store, project, tmp_path, 
         build_snapshot(session, store, project, "r", [rf("a.py"), rf("a.py")])
     monkeypatch.undo()
     _assert_clean_and_usable(session, store, project, tmp_path)
+
+
+def test_case_only_duplicate_rejected_before_write(session, store, project, tmp_path):
+    with pytest.raises(ValueError, match="duplicate path"):
+        build_snapshot(session, store, project, "r", [rf("A.py"), rf("a.py")])
+    root = tmp_path / "store"
+    assert not root.exists() or not any(root.iterdir())
+
+
+def test_nfc_nfd_duplicate_rejected(session, store, project):
+    nfc = "caf" + chr(0xE9) + ".py"
+    nfd = "cafe" + chr(0x301) + ".py"
+    with pytest.raises(ValueError, match="duplicate path"):
+        build_snapshot(session, store, project, "r", [rf(nfc), rf(nfd)])
+
+
+def test_ignore_behavior_pinned(session, store, project):
+    names = ["Build/x", "build", "./build/x", "a//build/x", "buildx/y.py", "vendors/x.py"]
+    snap = build_snapshot(session, store, project, "r", [rf(n) for n in names])
+    assert stored_paths(session, snap) == ["Build/x", "buildx/y.py", "vendors/x.py"]
+    assert snap.stack["skipped_paths"] == []
+
+
+def test_cleanup_delete_failure_does_not_mask_original(
+    session, store, project, tmp_path, monkeypatch, caplog
+):
+    real_put = store.put
+
+    def bad_put(sid, path, data):
+        raise OSError("disk full")
+
+    def bad_delete(sid):
+        raise RuntimeError("cleanup boom")
+
+    monkeypatch.setattr(store, "put", bad_put)
+    monkeypatch.setattr(store, "delete_snapshot", bad_delete)
+    with caplog.at_level("WARNING"):
+        with pytest.raises(OSError, match="disk full"):
+            build_snapshot(session, store, project, "r", [rf("a.py")])
+    assert any("cleanup boom" in (r.exc_text or "") for r in caplog.records)
+    monkeypatch.undo()
+    assert session.scalars(select(Snapshot)).all() == []
+    assert build_snapshot(session, store, project, "again", [rf("z.py")]).file_count == 1
+
+
+def test_cleanup_rollback_failure_does_not_mask_original(
+    session, store, project, monkeypatch, caplog
+):
+    monkeypatch.setattr(builder_mod, "_check_duplicates", lambda files: None)
+    real_begin = session.begin_nested
+
+    def begin():
+        nested = real_begin()
+
+        def bad_rollback():
+            raise RuntimeError("rollback boom")
+
+        nested.rollback = bad_rollback
+        return nested
+
+    monkeypatch.setattr(session, "begin_nested", begin)
+    with caplog.at_level("WARNING"):
+        with pytest.raises(IntegrityError):
+            build_snapshot(session, store, project, "r", [rf("a.py"), rf("a.py")])
+    assert any("rollback boom" in (r.exc_text or "") for r in caplog.records)
