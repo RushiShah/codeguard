@@ -39,5 +39,30 @@ Write-Host "Applying database migrations..."
 & $py -m alembic upgrade head
 if ($LASTEXITCODE -ne 0) { throw "Migrations failed." }
 
+# PR review worker: only when GITHUB_TOKEN is set in backend/.env (the value is never printed).
+$hasToken = $false
+foreach ($line in (Get-Content ".env")) {
+    if ($line -match '^\s*GITHUB_TOKEN\s*=\s*(.*)$') {
+        $val = $Matches[1].Trim().Trim('"').Trim("'")
+        if ($val) { $hasToken = $true }
+    }
+}
+$worker = $null
+if ($hasToken) {
+    Write-Host "Starting the PR review worker (logs: backend/worker.log)"
+    $wargs = @{
+        FilePath = (Resolve-Path $py).Path; ArgumentList = @("-m", "app.worker")
+        WorkingDirectory = (Get-Location).Path; WindowStyle = "Hidden"; PassThru = $true
+        RedirectStandardOutput = "worker.out.log"; RedirectStandardError = "worker.log"
+    }
+    $worker = Start-Process @wargs
+} else {
+    Write-Host "GITHUB_TOKEN is not set in backend/.env: PR review worker skipped (PR review disabled)."
+}
+
 Write-Host "AI CodeGuard is starting on http://127.0.0.1:8000  (Ctrl+C to stop)"
-& $py -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+try {
+    & $py -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+} finally {
+    if ($worker -and -not $worker.HasExited) { Stop-Process -Id $worker.Id -Force -ErrorAction SilentlyContinue }
+}

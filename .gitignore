@@ -6,3 +6,5 @@ __pycache__/
 .pytest_cache/
 snapshots/
 *.egg-info/
+backend/worker.log
+backend/worker.out.log
