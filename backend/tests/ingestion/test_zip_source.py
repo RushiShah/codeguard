@@ -388,31 +388,98 @@ def _with_comment(data, comment):
     return data[:-2] + struct.pack("<H", len(comment)) + comment
 
 
-def _differential_cases():
-    sig = bytes([0x50, 0x4B, 5, 6])
+def z64_extensible_reloff(n_real=120, ext=200):
+    """n_real records, then one record whose comment hides a zip64 record with extensible
+    data and a locator (reloff points at the record). The classic EOCD describes only the
+    one hidden-in record; patched zipfile would follow reloff and parse everything."""
+    huge = b"".join(cdrec(f"f{i}.py") for i in range(n_real))
+    z64_len = 56 + ext
+    last_len = 46 + len("r.py")
+    z64 = struct.pack("<4sQHHIIQQQQ", bytes([0x50, 0x4B, 6, 6]), 44 + ext, 45, 45, 0, 0,
+                      1, 1, len(huge) + last_len, 0) + b"E" * ext
+    loc = struct.pack("<4sIQI", bytes([0x50, 0x4B, 6, 7]), 0, len(huge) + last_len, 1)
+    last = cdrec("r.py", comment_len=z64_len + 20) + z64 + loc
+    eocd = struct.pack("<4sHHHHIIH", bytes([0x50, 0x4B, 5, 6]), 0, 0, 1, 1, last_len + z64_len + 20,
+                       len(huge), 0)
+    return huge + last + eocd
+
+
+def test_extensible_zip64_with_reloff_rejected_without_parsing(monkeypatch):
+    data = z64_extensible_reloff()
+    _no_parse(monkeypatch)
+    with pytest.raises(InvalidArchive):
+        read_zip(data, BIG, 50)
+
+
+def test_locator_without_record_at_fixed_offset_is_invalid():
+    base = many_stored(3)
+    body, eocd = base[:-22], base[-22:]
+    loc = struct.pack("<4sIQI", bytes([0x50, 0x4B, 6, 7]), 0, 0, 1)
+    with pytest.raises(InvalidArchive):
+        read_zip(body + loc + eocd, BIG, 50)
+
+
+def test_multi_disk_zip64_locator_rejected():
+    data = bytearray(to_zip64(many_stored(2), 2))
+    loc = data.index(bytes([0x50, 0x4B, 6, 7]))
+    struct.pack_into("<I", data, loc + 4, 1)
+    with pytest.raises(InvalidArchive):
+        read_zip(bytes(data), BIG, 50)
+
+
+def test_locator_signature_inside_last_record_before_canonical_eocd_rejected():
+    # Directory whose final record ends with bytes that look like a zip64 locator: our
+    # canonical EOCD would sit right after it, so zipfile could be steered. Fail closed.
+    loc_sig = bytes([0x50, 0x4B, 6, 7])
+    comment = loc_sig + b"x" * 16
+    huge = cdrec("a.py", comment_len=len(comment)) + comment
+    eocd = struct.pack("<4sHHHHIIH", bytes([0x50, 0x4B, 5, 6]), 0, 0, 1, 1, len(huge), 0, 0)
+    with pytest.raises(InvalidArchive):
+        read_zip(huge + eocd, BIG, 50)
+
+
+def test_comment_of_max_length_reads():
+    data = _with_comment(make_zip([("a.py", b"1")]), b"c" * 65535)
+    assert [f.path for f in read_zip(data, BIG, 10)] == ["a.py"]
+
+
+def test_zip64_archive_still_reads_after_canonicalization():
+    assert len(read_zip(to_zip64(many_stored(3), 3), BIG, 50)) == 3
+
+
+def _fake_eocd_in_comment():
+    fake = struct.pack("<4sHHHHIIH", bytes([0x50, 0x4B, 5, 6]), 0, 0, 0, 0, 0, 0, 0)
+    return _with_comment(many_stored(4), b"hi" + fake)
+
+
+def _multiple_eocds():
+    return many_stored(2) + many_stored(3)
+
+
+def _crafted_archives():
     return {
         "classic": many_stored(4),
+        "empty": make_zip([]),
         "classic_comment": _with_comment(many_stored(4), b"hello"),
         "zip64_sentinel": to_zip64(many_stored(4), 4),
         "zip64_real_classic": to_zip64_real_classic(many_stored(4)),
         "stub_classic": b"STUB" * 50 + many_stored(4),
         "stub_zip64": b"STUB" * 50 + to_zip64(many_stored(4), 4),
-        "eocd_like_bytes_in_data": make_zip([("a.bin", sig + b"x" * 30), ("b.py", b"1")],
-                                            compression=zipfile.ZIP_STORED),
+        "fake_eocd_in_comment": _fake_eocd_in_comment(),
+        "multiple_eocds": _multiple_eocds(),
         "hidden_zip64": poc_hidden_zip64(60),
+        "z64_extensible": z64_extensible_reloff(60),
+        "lying_count": lie_about_count(many_stored(30), 1),
     }
 
 
-@pytest.mark.parametrize("case", sorted(_differential_cases()))
-def test_walk_matches_zipfile_central_directory_location(case):
-    # Differential test: our walk must see exactly the bytes zipfile will parse.
-    # Uses zipfile's private _EndRecData / start_dir on purpose; it must pass on any
-    # Python upgrade because zip_source mirrors CPython 3.13's zipfile arithmetic.
-    from app.ingestion.zip_source import _locate_central_directory
+@pytest.mark.parametrize("case", sorted(_crafted_archives()))
+def test_zipfile_parses_exactly_the_walked_directory(case):
+    from app.ingestion.zip_source import _canonicalize
 
-    data = _differential_cases()[case]
-    start, size, _total = _locate_central_directory(data)
-    zf = zipfile.ZipFile(io.BytesIO(data))
-    endrec = zipfile._EndRecData(io.BytesIO(data))
-    assert start == zf.start_dir
-    assert size == endrec[zipfile._ECD_SIZE]
+    data = _crafted_archives()[case]
+    try:
+        canon, walked = _canonicalize(data, 1000)
+    except (InvalidArchive, ZipTooManyEntries):
+        return  # failing closed is always acceptable
+    assert len(zipfile.ZipFile(io.BytesIO(canon)).infolist()) == walked

@@ -26,8 +26,6 @@ __all__ = [
 ]
 
 
-# The walk below mirrors CPython 3.13's zipfile; the differential test must pass on any
-# Python upgrade.
 _SIG_EOCD = bytes([0x50, 0x4B, 5, 6])
 _SIG_ZIP64_EOCD = bytes([0x50, 0x4B, 6, 6])
 _EOCD_LEN = 22
@@ -47,59 +45,40 @@ _ZIP64_LOC_LEN = 20
 _CDIR_FIXED = 46
 
 
-def _locate_central_directory(archive: bytes) -> tuple[int, int, int]:
-    """Return (start, size, declared_total) exactly as CPython 3.13's zipfile computes them.
+def _canonicalize(archive: bytes, max_entries: int) -> tuple[bytes, int]:
+    """Return (canon, entry_count): an archive zipfile will parse as exactly the directory we walked.
 
-    Mirrors zipfile._EndRecData, _EndRecData64 and ZipFile._RealGetContents. The zip64
-    pair (locator at EOCD-20, record at EOCD-76) is honored whenever both signatures are
-    present, whatever the classic fields hold. BytesIO clamps negative seeks to 0, so
-    the reads below clamp the same way.
+    We interpret the end-of-central-directory ourselves and strictly (any ambiguity is
+    InvalidArchive), count the records with struct, then rebuild the archive as
+    everything up to the end of the directory plus our own 22-byte classic EOCD.
+    zipfile never sees the original EOCD, zip64 record, locator or comment, so its own
+    (version-dependent) EOCD logic cannot be steered to a different directory.
     """
     n = len(archive)
-    tail = archive[n - _EOCD_LEN :] if n >= _EOCD_LEN else b""
-    if len(tail) == _EOCD_LEN and tail[:4] == _SIG_EOCD and tail[-2:] == bytes(2):
-        pos = n - _EOCD_LEN
-    else:
-        window = max(n - _MAX_COMMENT - _EOCD_LEN, 0)
-        found = archive.rfind(_SIG_EOCD, window)
-        if found < 0 or found + _EOCD_LEN > n:
-            raise InvalidArchive("end of central directory record not found")
-        pos = found
+    pos = archive.rfind(_SIG_EOCD, max(n - _MAX_COMMENT - _EOCD_LEN, 0))
+    if pos < 0 or pos + _EOCD_LEN > n:
+        raise InvalidArchive("end of central directory record not found")
     total = struct.unpack_from("<H", archive, pos + 10)[0]
     size_cd, offset_cd = struct.unpack_from("<II", archive, pos + 12)
     shift = 0
-
-    loc_at = max(pos - _ZIP64_LOC_LEN, 0)
-    loc = archive[loc_at : loc_at + _ZIP64_LOC_LEN]
-    if len(loc) == _ZIP64_LOC_LEN and loc[:4] == _SIG_ZIP64_LOC:
-        _sig, diskno, _reloff, disks = struct.unpack("<4sIQI", loc)
+    if pos >= _ZIP64_LOC_LEN and archive[pos - _ZIP64_LOC_LEN : pos - _ZIP64_LOC_LEN + 4] == _SIG_ZIP64_LOC:
+        _sig, diskno, _reloff, disks = struct.unpack_from("<4sIQI", archive, pos - _ZIP64_LOC_LEN)
         if diskno != 0 or disks > 1:
             raise InvalidArchive("multi-disk archives are not supported")
-        z64_at = max(pos - _ZIP64_LOC_LEN - _ZIP64_EOCD_LEN, 0)
-        rec = archive[z64_at : z64_at + _ZIP64_EOCD_LEN]
-        if len(rec) == _ZIP64_EOCD_LEN and rec[:4] == _SIG_ZIP64_EOCD:
-            total, size_cd, offset_cd = struct.unpack_from("<QQQ", rec, 32)
-            shift = _ZIP64_EOCD_LEN + _ZIP64_LOC_LEN
-
-    start = offset_cd + (pos - size_cd - offset_cd - shift)  # offset_cd + concat
-    if start < 0:
-        raise InvalidArchive("bad offset for central directory")
-    return start, size_cd, total
-
-
-def _precheck_entry_count(archive: bytes, max_entries: int) -> None:
-    """Bound the entry count before zipfile parses the central directory.
-
-    zipfile ignores the declared count and loops on the directory size, so the declared
-    count is only a cheap first gate; we also walk the records ourselves over the exact
-    byte range zipfile will parse.
-    """
-    start, size_cd, total = _locate_central_directory(archive)
+        z64 = pos - _ZIP64_LOC_LEN - _ZIP64_EOCD_LEN
+        if z64 < 0 or archive[z64 : z64 + 4] != _SIG_ZIP64_EOCD:
+            raise InvalidArchive("unsupported zip64 layout")
+        total, size_cd, offset_cd = struct.unpack_from("<QQQ", archive, z64 + 32)
+        shift = _ZIP64_EOCD_LEN + _ZIP64_LOC_LEN
     if total > max_entries:
         raise ZipTooManyEntries(f"archive declares {total} entries (limit {max_entries})")
+    if size_cd > 0xFFFFFFFF or offset_cd > 0xFFFFFFFF:
+        raise InvalidArchive("central directory size/offset out of range")
+    start = pos - shift - size_cd
+    if start < 0:
+        raise InvalidArchive("bad offset for central directory")
     end = start + size_cd
-    if end > len(archive):
-        raise InvalidArchive("central directory out of range")
+
     p = start
     count = 0
     while p < end:
@@ -113,11 +92,22 @@ def _precheck_entry_count(archive: bytes, max_entries: int) -> None:
         if count > max_entries:
             raise ZipTooManyEntries(f"archive has more than {max_entries} entries")
 
+    # zipfile (some versions) honors a zip64 locator found 20 bytes before the EOCD even
+    # without sentinels; our directory bytes must not be able to fake one there.
+    probe = max(end - _ZIP64_LOC_LEN, 0)
+    if archive[probe : probe + 4] == _SIG_ZIP64_LOC:
+        raise InvalidArchive("ambiguous zip64 locator in central directory")
+
+    eocd = struct.pack("<4sHHHHIIH", _SIG_EOCD, 0, 0, min(count, 0xFFFF), min(count, 0xFFFF),
+                       size_cd, offset_cd, 0)
+    # archive[:end] copies up to the capped (max_zip_bytes) archive once; acceptable.
+    return archive[:end] + eocd, count
+
 
 def read_zip(archive: bytes, max_bytes: int, max_entries: int) -> list[RawFile]:
-    _precheck_entry_count(archive, max_entries)
+    canon, _count = _canonicalize(archive, max_entries)
     try:
-        with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        with zipfile.ZipFile(io.BytesIO(canon)) as zf:
             return _read(zf, max_bytes, max_entries)
     except IngestError:
         raise
