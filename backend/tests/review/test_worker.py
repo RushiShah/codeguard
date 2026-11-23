@@ -11,6 +11,7 @@ from app.db import Base
 from app.ingestion.github_source import (
     FetchResult,
     GitHubAuthError,
+    GitHubNotFound,
     GitHubRateLimited,
     GitHubUnavailable,
 )
@@ -752,3 +753,23 @@ def test_analyze_enqueue_failure_rolls_back_ingest_and_cleans_snapshot(sf, store
         assert s.scalar(sa.select(sa.func.count()).select_from(Snapshot)) == 0
     job = only_job(sf)
     assert job.status == "queued" and job.last_error == "RuntimeError"
+
+
+def test_analyze_auth_error_from_get_file_fails_job_without_row(sf, store):
+    rid = ingest_ready(sf, store)
+    run(sf, store, AnalyzeApi(base={"lib.py": LIB_BASE}, get_error=GitHubAuthError("bad " + TOKEN)))
+    job = job_of(sf, "analyze_revision")
+    assert job.status == "failed" and job.attempts == 1
+    assert job.last_error == "github: authentication failed"
+    assert analyses(sf) == []
+    with sf() as s:
+        r = s.get(PullRequestRevision, rid)
+        assert r.status == "ready" and r.error is None and r.snapshot_id is not None
+
+
+def test_analyze_not_found_base_still_completes(sf, store):
+    ingest_ready(sf, store)
+    run(sf, store, AnalyzeApi(get_error=GitHubNotFound("gone")))
+    assert job_of(sf, "analyze_revision").status == "done"
+    [a] = analyses(sf)
+    assert a.status == "ready" and a.stats["base_files_fetched"] == 0

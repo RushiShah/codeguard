@@ -163,6 +163,11 @@ def test_e2e_removed_function_with_caller_is_high_risk(env, caplog):
         assert any("helper" in reason and "lib.py" in reason for reason in body["risk_reasons"])
         removed = [c for c in body["changed_symbols"] if c["change"] == "removed"]
         assert [c["qualname"] for c in removed] == ["helper"]
+        [impact] = body["impacts"]
+        assert impact["symbol"]["qualname"] == "helper" and impact["caller_count"] == 1
+        assert [(c["path"], c["line"], c["caller"]) for c in impact["callers"]] == [
+            ("app.py", 5, "run_app")
+        ]
         assert TOKEN not in r.text
         assert TOKEN not in caplog.text
     finally:

@@ -5,7 +5,7 @@ import sqlalchemy as sa
 
 from app.config import Settings
 from app.ingestion.builder import build_snapshot
-from app.ingestion.github_source import GitHubNotFound, GitHubRateLimited
+from app.ingestion.github_source import GitHubAuthError, GitHubNotFound, GitHubRateLimited
 from app.ingestion.store import LocalSnapshotStore
 from app.ingestion.types import RawFile
 from app.models import (
@@ -191,6 +191,16 @@ def test_base_ingest_error_is_base_unavailable(session, store, ctx):
     a = only(session, rev)
     assert [(c["qualname"], c["change"]) for c in a.changed_symbols] == [("one", "modified")]
     assert a.stats["base_files_fetched"] == 0
+
+
+def test_base_auth_error_propagates_and_stores_nothing(session, store, ctx):
+    rev = make_rev(
+        session, store, ctx, {"lib.py": LIB_HEAD, "app.py": APP},
+        [("lib.py", "modified", [[1, 2]], None)],
+    )
+    with pytest.raises(GitHubAuthError):
+        run(session, store, rev, FakeApi({"lib.py": LIB_BASE}, error=GitHubAuthError("x")))
+    assert analyses(session, rev) == []
 
 
 def test_max_base_files_counts_skipped(session, store, ctx):

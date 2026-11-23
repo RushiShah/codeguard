@@ -99,7 +99,9 @@ example `too_large`, `unsafe_path`, `path_collision`); `stack.skipped_count` is 
 Plan 2A adds pull request **intake**: a background worker polls GitHub for open pull requests
 of projects that opted in, records each head commit as a revision, stores the changed files,
 patches and changed line ranges, and takes a full snapshot of the head commit (reusing the
-Plan 1 snapshot and stack detection). There is no analysis, no AI and no comment posting yet.
+Plan 1 snapshot and stack detection). Plan 2A itself does no analysis; regression-risk
+analysis is added by Plan 2B (see [Regression risk (Plan 2B)](#regression-risk-plan-2b)).
+There is no AI and no comment posting yet.
 
 **Enable review on a project** (GitHub projects only):
 
@@ -141,7 +143,9 @@ gives no patch); and a head-commit snapshot per revision.
 - Fork pull requests: the head snapshot is fetched as the tarball of the **base** repository
   at the head SHA, which assumes GitHub serves fork commits that way. This is unverified until
   tried with a real token; the fallback `refs/pull/<n>/head` is not implemented.
-- No analysis, AI review or comment posting yet (Plans 2B-2D and 3).
+- Regression-risk analysis arrives in Plan 2B (see
+  [Regression risk (Plan 2B)](#regression-risk-plan-2b)); AI review and comment posting are
+  not done yet (Plans 2C-2D and 3).
 - On Windows the worker only shuts down gracefully on Ctrl+C. `start.ps1` stops it with
   `taskkill /PID <id> /T /F` (the whole process tree), which kills it; that is acceptable
   because interrupted jobs are recovered through the stale-lock path. Closing the console
@@ -179,8 +183,9 @@ without import resolution. An impact is flagged `ambiguous` when the name is com
 - `high`: a removed or signature-changed public symbol that still has a caller, or any changed
   symbol with at least `risk_high_callers` (10) callers. Ambiguous names never raise to high.
 - `medium`: at least `risk_medium_callers` (3) callers and no test reaches it; a public
-  signature change; a removed symbol with a caller; an ambiguous name with 3+ callers; or a
-  changed migration file (`migrations/`, `alembic/versions/`, `database/migrations/`, `*.sql`).
+  signature change; a removed symbol with a caller; an ambiguous name with at least
+  `risk_medium_callers` callers; or a changed migration file (`migrations/`,
+  `alembic/versions/`, `database/migrations/`, `*.sql`).
 - `unknown`: code files changed but none of them could be parsed.
 - `low`: everything else (no code files changed, no callers, or callers below thresholds).
 
@@ -229,7 +234,8 @@ also the base-file size cap) and `MAX_BASE_FILES` (100 base files fetched per an
   not refresh an existing analysis.
 - Base files are fetched for at most `MAX_BASE_FILES` changed files; beyond that, removed
   symbols in the remaining files are not detected (`stats.base_files_skipped`). A base file
-  that cannot be fetched falls back to the changed line ranges.
+  that cannot be fetched falls back to the changed line ranges; a GitHub authentication
+  error instead fails the analysis job (no analysis is stored).
 - A pull request that only deletes code files that have no callers reports `unknown` (no
   changed code file is left to parse).
 - Each analysis re-parses the whole head snapshot, so cost grows with repository size.

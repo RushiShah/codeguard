@@ -5,7 +5,7 @@ inside one savepoint that replaces any previous RevisionAnalysis row for the rev
 failure leaves the previous row (or no row) untouched and the exception propagates for the
 job to retry. Base-file fetch problems are not failures: a per-file GitHub error makes that
 file's base unavailable (changed symbols fall back to diff ranges) and a rate limit stops
-further base fetching. Every string stored is free of NUL and lone surrogates.
+further base fetching. An authentication error is not per-file and propagates. Every string stored is free of NUL and lone surrogates.
 """
 import logging
 from dataclasses import asdict
@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.ingestion.errors import IngestError
-from app.ingestion.github_source import GitHubRateLimited
+from app.ingestion.github_source import GitHubAuthError, GitHubRateLimited
 from app.ingestion.store import SnapshotStore
 from app.models import (
     Project,
@@ -76,6 +76,9 @@ def _fetch_base(
         except GitHubRateLimited:
             skipped += len(todo) - i
             break
+        except GitHubAuthError:
+            # Not per-file: every base would be missing and the verdict silently wrong.
+            raise
         except (IngestError, ValueError):
             # Per-file failure (not found, unavailable, unfetchable path): base unavailable.
             base[path] = None
