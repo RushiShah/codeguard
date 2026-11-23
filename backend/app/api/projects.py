@@ -1,7 +1,9 @@
 import hashlib
+import logging
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -204,6 +206,25 @@ def _read_capped(file: UploadFile, limit: int) -> bytes:
             raise HTTPException(status_code=413, detail="Archive is too large")
 
 
+log = logging.getLogger(__name__)
+
+
+@contextmanager
+def _ingest_errors() -> Iterator[None]:
+    """Map every failure on the ingestion path to a fixed-message HTTP error."""
+    try:
+        yield
+    except HTTPException:
+        raise
+    except IngestError as exc:
+        raise _http_error(exc) from None
+    except ValueError:  # e.g. the builder's duplicate-path check
+        raise HTTPException(status_code=422, detail="Invalid archive contents") from None
+    except Exception:
+        log.exception("unexpected ingestion failure")
+        raise HTTPException(status_code=500, detail="Internal error") from None
+
+
 def _persist(
     session: Session,
     store: SnapshotStore,
@@ -212,11 +233,18 @@ def _persist(
     files: list[RawFile],
     skipped: list[dict] | None = None,
 ) -> Snapshot:
+    snapshot_id = None
     try:
         snapshot = build_snapshot(session, store, project, source_ref, files, skipped=skipped)
+        snapshot_id = snapshot.id
         session.commit()
     except BaseException:
         session.rollback()
+        if snapshot_id is not None:  # builder succeeded, so its files exist; commit failed
+            try:
+                store.delete_snapshot(snapshot_id)
+            except Exception:
+                log.warning("cleanup after failed commit failed for %s", snapshot_id, exc_info=True)
         raise
     return snapshot
 
@@ -232,13 +260,11 @@ def upload_zip(
     project = _get_project(session, project_id)
     if project.source_type != "zip":
         raise HTTPException(status_code=409, detail="Project source_type is not zip")
-    data = _read_capped(file, settings.max_zip_bytes)
-    try:
+    data = _read_capped(file, settings.max_zip_bytes)  # deferred: bytes(buf) copy doubles peak memory
+    with _ingest_errors():
         files = read_zip(data, settings.max_zip_bytes, settings.max_zip_entries)
         source_ref = "zip:" + hashlib.sha256(data).hexdigest()[:12]
         return _persist(session, store, project, source_ref, files)
-    except IngestError as exc:
-        raise _http_error(exc) from None
 
 
 @router.post(
@@ -259,8 +285,9 @@ def snapshot_from_github(
     if not token:
         raise HTTPException(status_code=503, detail="GitHub is not configured")
     ref = body.ref if body else None
-    try:
+    with _ingest_errors():
         try:
+            # deferred: the fetch runs inside the open DB transaction (holds a connection)
             result = fetcher(project.github_repo, ref, token)
         except ValueError:
             # fetch_repo rejects a malformed token (ref/repo were validated earlier).
@@ -268,8 +295,6 @@ def snapshot_from_github(
         return _persist(
             session, store, project, result.commit_sha, result.files, skipped=result.skipped
         )
-    except IngestError as exc:
-        raise _http_error(exc) from None
 
 
 @router.get("/projects/{project_id}/snapshots", response_model=list[SnapshotOut])

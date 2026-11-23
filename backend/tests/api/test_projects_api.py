@@ -252,6 +252,7 @@ def test_missing_content_length_411(api):
         headers={"Content-Type": "multipart/form-data; boundary=x"},
     )
     assert r.status_code == 411
+    assert r.json() == {"detail": "Content-Length required"}
 
 
 def test_declared_content_length_over_limit_413_before_parsing(api, monkeypatch):
@@ -266,6 +267,7 @@ def test_declared_content_length_over_limit_413_before_parsing(api, monkeypatch)
         },
     )
     assert r.status_code == 413
+    assert r.json() == {"detail": "Archive is too large"}
 
 
 def test_zip_endpoint_on_github_project_409(api):
@@ -348,8 +350,9 @@ def test_github_build_failure_leaves_nothing(api, fetcher, session, snap_dir):
     # duplicate paths make the builder raise ValueError after validation: route must clean up
     fetcher["result"] = FetchResult("c" * 40, [RawFile("a.txt", b"1"), RawFile("a.txt", b"2")], [])
     before = count_snapshots(session)
-    with pytest.raises(ValueError):
-        api.post(f"/projects/{p['id']}/snapshots/github", json={})
+    r = api.post(f"/projects/{p['id']}/snapshots/github", json={})
+    assert r.status_code == 422
+    assert r.json() == {"detail": "Invalid archive contents"}
     assert count_snapshots(session) == before
     assert snap_dir_empty(snap_dir)
 

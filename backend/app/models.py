@@ -23,6 +23,7 @@ class _Common:
 
 class Organization(_Common, Base):
     __tablename__ = "organizations"
+    __table_args__ = (UniqueConstraint("name", name="uq_organizations_name"),)
 
     name: Mapped[str] = mapped_column(String(255))
 

@@ -54,22 +54,46 @@ def create_token() -> str:
     return jwt.encode(claims, secret, algorithm=ALGORITHM)
 
 
+class AuthError(Exception):
+    """Authentication failure carrying the HTTP status and a fixed, safe message."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+def _check_token(token: str | None) -> str:
+    """Validate a bearer token; raise AuthError (503 weak secret, 401 otherwise)."""
+    secret = get_settings().jwt_secret
+    if len(secret.encode()) < MIN_SECRET_BYTES:
+        raise AuthError(503, "Authentication is not configured")
+    if not token:
+        raise AuthError(401, "Not authenticated")
+    try:
+        claims = jwt.decode(
+            token, secret, algorithms=[ALGORITHM], options={"require": ["exp", "sub"]}
+        )
+    except jwt.PyJWTError:
+        raise AuthError(401, "Not authenticated") from None
+    return claims["sub"]
+
+
+def authenticate(authorization: str | None) -> str:
+    """Validate a raw Authorization header value ('Bearer <token>')."""
+    scheme, _, token = (authorization or "").partition(" ")
+    return _check_token(token.strip() if scheme.lower() == "bearer" else None)
+
+
 def require_user(
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> str:
-    secret = _secret()
-    if creds is None:
-        raise _unauthorized("Not authenticated")
     try:
-        claims = jwt.decode(
-            creds.credentials,
-            secret,
-            algorithms=[ALGORITHM],
-            options={"require": ["exp", "sub"]},
-        )
-    except jwt.PyJWTError:
-        raise _unauthorized("Not authenticated") from None
-    return claims["sub"]
+        return _check_token(creds.credentials if creds else None)
+    except AuthError as exc:
+        if exc.status == 503:
+            raise HTTPException(status_code=503, detail=exc.detail) from None
+        raise _unauthorized(exc.detail) from None
 
 
 class LoginRequest(BaseModel):
