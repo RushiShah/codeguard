@@ -9,6 +9,7 @@ import httpx
 
 from app.config import get_settings
 from app.ingestion.collisions import PathRegistry, show
+# Tar extraction reuses ZipTooLarge/ZipTooManyEntries for its size and entry limits.
 from app.ingestion.errors import (
     IngestError,
     InvalidArchive,
@@ -16,7 +17,7 @@ from app.ingestion.errors import (
     ZipTooLarge,
     ZipTooManyEntries,
 )
-from app.ingestion.paths import safe_path
+from app.ingestion.paths import classify_path
 from app.ingestion.types import RawFile
 
 __all__ = [
@@ -33,6 +34,7 @@ _TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
 _MAX_REDIRECTS = 5
 _REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA_RE = re.compile(r"[0-9a-fA-F]{7,40}")
+_FULL_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
 _MAX_REF_LEN = 255
 
 
@@ -102,7 +104,9 @@ class _GzipReader:
                 try:
                     out = self._d.decompress(self._in, n)
                 except zlib.error:
-                    raise InvalidArchive("invalid gzip stream") from None
+                    out = None
+                if out is None:
+                    raise InvalidArchive("invalid gzip stream")
                 self._in = self._d.unused_data if self._d.eof else self._d.unconsumed_tail
                 if out:
                     self._decompressed += len(out)
@@ -141,14 +145,20 @@ def _raise_for_status(resp: httpx.Response) -> None:
     raise GitHubUnavailable(f"GitHub returned status {code}")
 
 
+def _is_nul(data: bytes) -> bool:
+    return data.count(0) == len(data)
+
+
 def _extract(chunks: Iterator[bytes], max_bytes: int, max_entries: int) -> FetchResult:
     reader = _GzipReader(chunks, max_bytes)
     files: list[RawFile] = []
     skipped: list[dict] = []
     registry = PathRegistry()
     top_name: str | None = None
+    global_comment: str | None = None
     count = 0
     remaining = max_bytes
+    failure: str | None = None
     try:
         with tarfile.open(fileobj=reader, mode="r|") as tf:  # type: ignore[call-overload]
             for m in tf:
@@ -156,17 +166,23 @@ def _extract(chunks: Iterator[bytes], max_bytes: int, max_entries: int) -> Fetch
                 if count > max_entries:
                     raise ZipTooManyEntries(f"archive has more than {max_entries} entries")
                 is_dir = m.isdir()
-                path = safe_path(m.name.rstrip("/") if is_dir else m.name)
+                path, status = classify_path(m.name.rstrip("/") if is_dir else m.name)
                 if path is None:
                     raise UnsafeArchive(f"unsafe entry name: {show(m.name)}")
                 top, _, rest = path.partition("/")
                 if top_name is None:
+                    if classify_path(top)[1] != "ok":
+                        raise UnsafeArchive(f"unsafe top-level folder: {show(top)}")
                     top_name = top
                 elif top != top_name:
                     raise InvalidArchive("archive has more than one top-level folder")
                 if not rest:
                     if not is_dir:
                         raise UnsafeArchive(f"entry has no path below the top folder: {show(m.name)}")
+                    continue
+                if status == "unportable":
+                    if not is_dir:
+                        skipped.append({"path": show(m.name), "reason": "unsupported_name"})
                     continue
                 registry.add(rest, is_dir)
                 if is_dir:
@@ -181,23 +197,46 @@ def _extract(chunks: Iterator[bytes], max_bytes: int, max_entries: int) -> Fetch
                     fh = tf.extractfile(m)
                     if fh is None:  # pragma: no cover - isreg guarantees a file object
                         raise InvalidArchive("unreadable tar member")
-                    # Never trust m.size: cap on bytes actually read.
-                    data = fh.read(remaining + 1)
+                    # m.size only sizes the buffer (the underlying read preallocates its
+                    # argument); the actual-bytes check below stays authoritative.
+                    data = fh.read(min(m.size, remaining) + 1)
                     if len(data) > remaining:
                         raise ZipTooLarge(f"archive exceeds {max_bytes} bytes when extracted")
                     remaining -= len(data)
                     files.append(RawFile(path=rest, data=data))
+            # tarfile stops at the first bad/zero header, so everything after the logical
+            # end must be NUL padding and the gzip stream must end cleanly (CRC/trailer).
+            # tf.fileobj.buf is tarfile's read-ahead of already-decompressed bytes.
+            if not _is_nul(getattr(tf.fileobj, "buf", b"")):
+                raise InvalidArchive("unexpected data after end of tar archive")
+            while chunk := reader.read(65536):
+                if not _is_nul(chunk):
+                    raise InvalidArchive("unexpected data after end of tar archive")
+            global_comment = tf.pax_headers.get("comment")
     except IngestError:
         raise
     except (tarfile.TarError, EOFError, OSError, ValueError, zlib.error) as exc:
-        raise InvalidArchive(f"invalid tar archive: {type(exc).__name__}") from None
+        failure = type(exc).__name__
+    if failure is not None:
+        raise InvalidArchive(f"invalid tar archive: {failure}")
     registry.check()
     if top_name is None:
         raise InvalidArchive("archive is empty")
+    if global_comment and _FULL_SHA_RE.fullmatch(global_comment):
+        return FetchResult(global_comment.lower(), files, skipped)
     sha = top_name.rsplit("-", 1)[-1]
     if "-" not in top_name or not _SHA_RE.fullmatch(sha):
         raise InvalidArchive(f"cannot read commit sha from top folder: {show(top_name)}")
     return FetchResult(sha.lower(), files, skipped)
+
+
+def _origin(url: httpx.URL) -> tuple[str, str, int]:
+    return url.scheme, url.host.lower(), url.port or 443
+
+
+def _allowed_redirect(url: httpx.URL) -> bool:
+    host = url.host.lower()
+    return url.scheme == "https" and not url.userinfo and (host == "github.com" or host.endswith(".github.com"))
 
 
 def _download(client: httpx.Client, url: str, token: str, max_bytes: int, max_entries: int) -> FetchResult:
@@ -207,6 +246,7 @@ def _download(client: httpx.Client, url: str, token: str, max_bytes: int, max_en
         "X-GitHub-Api-Version": "2022-11-28",
         "Accept-Encoding": "identity",
     }
+    origin = _origin(httpx.URL(url))
     for _ in range(_MAX_REDIRECTS + 1):
         with client.stream("GET", url, headers=headers, timeout=_TIMEOUT, follow_redirects=False) as resp:
             if resp.status_code in (301, 302, 303, 307, 308):
@@ -214,17 +254,20 @@ def _download(client: httpx.Client, url: str, token: str, max_bytes: int, max_en
                 if not location:
                     raise GitHubUnavailable("redirect without location")
                 nxt = httpx.URL(url).join(location)
-                if nxt.scheme != "https":
-                    raise GitHubUnavailable("refusing non-https redirect")
-                if nxt.host != httpx.URL(url).host:
+                if not _allowed_redirect(nxt):
+                    raise GitHubUnavailable("refusing redirect to a non-GitHub or non-https target")
+                if _origin(nxt) != origin:
                     headers = {k: v for k, v in headers.items() if k != "Authorization"}
                 url = str(nxt)
                 continue
             _raise_for_status(resp)
+            # Wire bytes only: httpx content decoders would inflate without regard to our caps.
+            if resp.headers.get("content-encoding", "").strip().lower() not in ("", "identity"):
+                raise GitHubUnavailable("unsupported content-encoding on tarball response")
             declared = resp.headers.get("content-length", "")
             if declared.isdigit() and int(declared) > max_bytes:
                 raise ZipTooLarge(f"download exceeds {max_bytes} bytes")
-            return _extract(resp.iter_bytes(), max_bytes, max_entries)
+            return _extract(resp.iter_raw(), max_bytes, max_entries)
     raise GitHubUnavailable("too many redirects")
 
 
@@ -240,10 +283,15 @@ def fetch_repo(repo: str, ref: str | None, token: str, client: httpx.Client | No
         url += "/" + quote(ref, safe="/")
     owned = client is None
     http = client or httpx.Client()
+    failure: str | None = None
     try:
-        return _download(http, url, token, settings.max_zip_bytes, settings.max_zip_entries)
-    except (httpx.HTTPError, httpx.StreamError, httpx.InvalidURL) as exc:
-        raise GitHubUnavailable(f"network error talking to GitHub: {type(exc).__name__}") from None
+        try:
+            return _download(http, url, token, settings.max_zip_bytes, settings.max_zip_entries)
+        except (httpx.HTTPError, httpx.StreamError, httpx.InvalidURL) as exc:
+            failure = type(exc).__name__  # keep only the name; raise outside the handler
     finally:
         if owned:
             http.close()
+    # Raised outside the except block so __context__ is None (httpx exceptions carry the
+    # request, whose headers hold the token).
+    raise GitHubUnavailable(f"network error talking to GitHub: {failure}")

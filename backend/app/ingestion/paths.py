@@ -1,4 +1,5 @@
 import re
+from typing import Literal
 
 MAX_PATH_LEN = 4096
 MAX_SEGMENT_LEN = 255
@@ -11,15 +12,39 @@ _RESERVED |= {"CONIN$", "CONOUT$"}
 _RESERVED |= {f"{d}{chr(c)}" for d in ("COM", "LPT") for c in (0xB9, 0xB2, 0xB3)}
 
 
-def _bad_segment(seg: str) -> bool:
-    if seg in ("", ".", ".."):
-        return True
-    if len(seg) > MAX_SEGMENT_LEN:
-        return True
+def _segment_problem(seg: str) -> str | None:
+    """Return "unsafe", "unportable" or None for one path segment."""
+    if seg in ("", ".", "..") or len(seg) > MAX_SEGMENT_LEN:
+        return "unsafe"
     if seg.endswith(".") or seg.endswith(" "):
-        return True
+        return "unportable"
     stem = seg.split(".", 1)[0].rstrip(" ")
-    return stem.upper() in _RESERVED
+    return "unportable" if stem.upper() in _RESERVED else None
+
+
+def classify_path(name: str) -> tuple[str | None, Literal["ok", "unsafe", "unportable"]]:
+    """Classify an untrusted name WITHOUT translating backslashes (they are literal).
+
+    "unsafe": empty, control chars/NUL, absolute, drive letter, empty/./.. segments or
+    length overflow -> (None, "unsafe"). "unportable": names that are legal on POSIX but
+    not on Windows / case-insensitive hosts (forbidden chars, reserved device names,
+    trailing dot/space, a literal backslash) -> (normalized_path, "unportable").
+    Unsafe always wins over unportable.
+    """
+    if not name or any(ord(c) < 0x20 or ord(c) == 0x7F for c in name):
+        return None, "unsafe"
+    if name.startswith("/") or _DRIVE.match(name):
+        return None, "unsafe"
+    if name.startswith("./"):
+        name = name[2:]
+    if len(name) > MAX_PATH_LEN:
+        return None, "unsafe"
+    problems = {_segment_problem(p) for p in name.split("/")}
+    if "unsafe" in problems:
+        return None, "unsafe"
+    if "unportable" in problems or _BACKSLASH in name or any(c in _FORBIDDEN_CHARS for c in name):
+        return name, "unportable"
+    return name, "ok"
 
 
 def safe_path(name: str) -> str | None:
@@ -27,19 +52,7 @@ def safe_path(name: str) -> str | None:
 
     Must stay a superset of the rules LocalSnapshotStore enforces, and also
     rejects names that are unsafe on Windows / case-insensitive hosts.
+    Backslashes are treated as separators (zip semantics).
     """
-    if not name or any(c in _FORBIDDEN_CHARS for c in name):
-        return None
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in name):
-        return None
-    name = name.replace(_BACKSLASH, "/")
-    if name.startswith("/") or _DRIVE.match(name):
-        return None
-    if name.startswith("./"):
-        name = name[2:]
-    if len(name) > MAX_PATH_LEN:
-        return None
-    parts = name.split("/")
-    if any(_bad_segment(p) for p in parts):
-        return None
-    return "/".join(parts)
+    path, status = classify_path(name.replace(_BACKSLASH, "/"))
+    return path if status == "ok" else None

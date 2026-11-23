@@ -4,6 +4,7 @@ import struct
 import zipfile
 import zlib
 
+from app.ingestion.collisions import PathRegistry, show as _show
 from app.ingestion.errors import (
     IngestError,
     InvalidArchive,
@@ -11,7 +12,6 @@ from app.ingestion.errors import (
     ZipTooLarge,
     ZipTooManyEntries,
 )
-from app.ingestion.collisions import PathRegistry, show as _show
 from app.ingestion.paths import safe_path
 from app.ingestion.types import RawFile
 

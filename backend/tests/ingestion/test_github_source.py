@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from app.ingestion import github_source
+from app.ingestion.collisions import show
 from app.ingestion.errors import (
     IngestError,
     InvalidArchive,
@@ -47,7 +48,7 @@ def set_limits(monkeypatch, max_bytes, max_entries=1000):
     )
 
 
-def make_tar(members, top=TOP):
+def make_tar_raw(members, top=TOP, global_sha=None):
     """members: (name, kind, payload); kind in file/dir/sym/hard/chr/blk/fifo."""
     buf = io.BytesIO()
     kinds = {
@@ -58,7 +59,8 @@ def make_tar(members, top=TOP):
         "blk": tarfile.BLKTYPE,
         "fifo": tarfile.FIFOTYPE,
     }
-    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+    pax = {"comment": global_sha} if global_sha else None
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT, pax_headers=pax) as tf:
         if top is not None:
             ti = tarfile.TarInfo(top)
             ti.type = tarfile.DIRTYPE
@@ -73,7 +75,11 @@ def make_tar(members, top=TOP):
                 if kind in ("sym", "hard"):
                     ti.linkname = payload
                 tf.addfile(ti)
-    return gzip.compress(buf.getvalue())
+    return buf.getvalue()
+
+
+def make_tar(members, top=TOP, global_sha=None):
+    return gzip.compress(make_tar_raw(members, top, global_sha))
 
 
 def files(*items, top=TOP):
@@ -84,8 +90,21 @@ def client_for(handler):
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
-def ok(body):
-    return client_for(lambda req: httpx.Response(200, content=body))
+class _Body(httpx.SyncByteStream):
+    def __init__(self, body):
+        self.body = body
+
+    def __iter__(self):
+        yield self.body
+
+
+def resp200(body, headers=None):
+    # stream= (not content=) so the response is not pre-read and iter_raw works.
+    return httpx.Response(200, headers=headers or {}, stream=_Body(body))
+
+
+def ok(body, headers=None):
+    return client_for(lambda req: resp200(body, headers))
 
 
 def status(code, headers=None):
@@ -110,7 +129,7 @@ def test_request_shape_and_headers():
 
     def handler(req):
         seen.append(req)
-        return httpx.Response(200, content=files(("a", b"1")))
+        return resp200(files(("a", b"1")))
 
     fetch(client_for(handler), ref="feature/x#y")
     req = seen[0]
@@ -128,7 +147,7 @@ def test_no_ref_requests_default_branch():
 
     def handler(req):
         seen.append(req)
-        return httpx.Response(200, content=files(("a", b"1")))
+        return resp200(files(("a", b"1")))
 
     fetch(client_for(handler))
     assert seen[0].url.raw_path == b"/repos/owner/repo/tarball"
@@ -141,7 +160,7 @@ def test_redirect_to_https_followed_without_token():
         seen.append(req)
         if req.url.host == "api.github.com":
             return httpx.Response(302, headers={"location": "https://codeload.github.com/o/r/legacy.tar.gz/x"})
-        return httpx.Response(200, content=files(("a", b"1")))
+        return resp200(files(("a", b"1")))
 
     sha, got, _ = fetch(client_for(handler))
     assert [f.path for f in got] == ["a"]
@@ -202,7 +221,7 @@ def test_5xx_raises_unavailable():
 
 def test_network_error_raises_unavailable():
     def handler(req):
-        raise httpx.ConnectError(f"boom {TOKEN}")
+        raise httpx.ConnectError(f"boom {TOKEN}", request=req)
 
     with pytest.raises(GitHubUnavailable):
         fetch(client_for(handler))
@@ -347,7 +366,7 @@ def test_compressed_size_cap_on_streamed_body(monkeypatch):
 
 def test_declared_content_length_over_cap_rejected_early(monkeypatch):
     set_limits(monkeypatch, 5000)
-    client = client_for(lambda req: httpx.Response(200, headers={"content-length": "999999"}, content=b"x" * 999999))
+    client = client_for(lambda req: resp200(b"x" * 999999, {"content-length": "999999"}))
     with pytest.raises(ZipTooLarge):
         fetch(client)
 
@@ -394,6 +413,7 @@ def _error_cases(monkeypatch):
     """Yield (name, callable) triggering every error path."""
     def err_client(exc):
         def handler(req):
+            exc._request = req
             raise exc
 
         return client_for(handler)
@@ -419,6 +439,17 @@ def _error_cases(monkeypatch):
     }
 
 
+def _chain(exc):
+    seen, stack = [], [exc]
+    while stack:
+        e = stack.pop()
+        if e is None or any(e is x for x in seen):
+            continue
+        seen.append(e)
+        stack += [e.__cause__, e.__context__]
+    return seen
+
+
 @pytest.mark.parametrize(
     "case",
     ["401", "404", "403rl", "403", "429", "5xx", "network", "timeout", "http_redirect", "traversal", "dup",
@@ -428,11 +459,192 @@ def test_token_never_in_exception_text(case, monkeypatch):
     run = _error_cases(monkeypatch)[case]
     with pytest.raises((IngestError, ValueError)) as ei:
         run()
-    assert TOKEN not in str(ei.value)
-    assert TOKEN not in repr(ei.value)
-    assert TOKEN not in repr(ei.value.args)
+    for e in _chain(ei.value):
+        assert TOKEN not in str(e)
+        assert TOKEN not in repr(e)
+        assert TOKEN not in repr(e.args)
+        req = getattr(e, "_request", None)
+        if req is not None:
+            assert TOKEN not in repr(dict(req.headers))
+
+
+@pytest.mark.parametrize("case", ["network", "timeout"])
+def test_network_errors_leave_no_context(case, monkeypatch):
+    with pytest.raises(GitHubUnavailable) as ei:
+        _error_cases(monkeypatch)[case]()
+    assert ei.value.__context__ is None and ei.value.__cause__ is None
 
 
 def test_token_not_in_result_repr():
     res = fetch(ok(files(("a", b"1"))))
     assert TOKEN not in repr(res)
+
+
+# ---- fix round 1 -----------------------------------------------------------
+
+BS = chr(92)
+
+
+def _peak(fn):
+    tracemalloc.start()
+    try:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            err = exc
+        else:
+            err = None
+        return err, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "gzip, gzip", "deflate", "br"])
+def test_content_encoding_rejected_without_decoding(encoding, monkeypatch):
+    set_limits(monkeypatch, 10**9)
+    inner = gzip.compress(bytes(100 * 10**6))
+    body = gzip.compress(inner) if "," in encoding else inner
+    assert len(body) < 400_000
+    client = ok(body, {"content-encoding": encoding})
+    err, peak = _peak(lambda: fetch(client))
+    assert isinstance(err, GitHubUnavailable)
+    assert peak < 3 * 10**6
+
+
+def test_identity_content_encoding_is_fine():
+    assert fetch(ok(files(("a", b"1")), {"content-encoding": "identity"})).files[0].path == "a"
+
+
+def test_many_tiny_files_do_not_preallocate_the_cap(monkeypatch):
+    set_limits(monkeypatch, 200 * 1024 * 1024, 5000)
+    body = files(*[(f"f{i}.txt", b"x") for i in range(300)])
+    client = ok(body)
+    err, peak = _peak(lambda: fetch(client))
+    assert err is None
+    assert peak < 4 * 10**6
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["aux.py", "con.txt", "a:b", "x/trailing.", "x/trailing ", "dir" + BS + "f.py", "q?.py", "NUL"],
+)
+def test_unportable_names_skipped_not_fatal(name):
+    body = make_tar([(f"{TOP}/{name}", "file", b"1"), (f"{TOP}/ok.py", "file", b"2")])
+    res = fetch(ok(body))
+    assert [f.path for f in res.files] == ["ok.py"]
+    assert res.skipped == [{"path": show(f"{TOP}/{name}"), "reason": "unsupported_name"}]
+
+
+def test_unportable_names_are_not_registered_for_collisions():
+    body = make_tar([(f"{TOP}/aux", "file", b"1"), (f"{TOP}/aux/b.py", "file", b"2")])
+    res = fetch(ok(body))
+    assert [f.path for f in res.files] == []
+    assert len(res.skipped) == 2
+
+
+def test_traversal_still_fatal_even_with_unportable_part():
+    for name in (f"{TOP}/aux/../x", f"{TOP}/../x", f"{TOP}/a/./b", f"{TOP}//b"):
+        with pytest.raises(UnsafeArchive):
+            fetch(ok(make_tar([(name, "file", b"1")])))
+
+
+def test_unportable_top_folder_is_fatal():
+    with pytest.raises(UnsafeArchive):
+        fetch(ok(files(("a", b"1"), top="ow:ner-repo-0123456")))
+
+
+def _redirect_client(target, seen):
+    def handler(req):
+        seen.append(req)
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"location": target})
+        return resp200(files(("a", b"1")))
+
+    return client_for(handler)
+
+
+def test_redirect_to_other_port_followed_without_token():
+    seen = []
+    fetch(_redirect_client("https://api.github.com:8443/x", seen))
+    assert len(seen) == 2 and "authorization" not in seen[1].headers
+
+
+def test_redirect_to_same_origin_keeps_token():
+    seen = []
+    fetch(_redirect_client("https://api.github.com/other", seen))
+    assert seen[1].headers["authorization"] == f"Bearer {TOKEN}"
+
+
+def test_redirect_to_github_subdomain_allowed():
+    seen = []
+    fetch(_redirect_client("https://codeload.github.com/x", seen))
+    assert len(seen) == 2
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "http://api.github.com/x",
+        "https://evil.example/x",
+        "https://evilgithub.com/x",
+        "https://github.com.evil.example/x",
+        "https://user:pw@codeload.github.com/x",
+    ],
+)
+def test_redirect_to_disallowed_target_refused(target):
+    seen = []
+    with pytest.raises(GitHubUnavailable):
+        fetch(_redirect_client(target, seen))
+    assert len(seen) == 1
+
+
+def _three_files_raw():
+    return make_tar_raw([(f"{TOP}/{n}", "file", b"x") for n in "abc"])
+
+
+def test_corrupt_mid_archive_header_is_not_silent_partial():
+    raw = bytearray(_three_files_raw())
+    raw[raw.find(f"{TOP}/b".encode()) + 148] ^= 0x55
+    with pytest.raises(InvalidArchive):
+        fetch(ok(gzip.compress(bytes(raw))))
+
+
+def test_truncated_gzip_after_tar_end_rejected():
+    with pytest.raises(InvalidArchive):
+        fetch(ok(gzip.compress(_three_files_raw())[:-8]))
+
+
+def test_bad_gzip_crc_rejected():
+    gz = bytearray(gzip.compress(_three_files_raw()))
+    gz[-8] ^= 0xFF
+    with pytest.raises(InvalidArchive):
+        fetch(ok(bytes(gz)))
+
+
+def test_trailing_garbage_after_tar_end_rejected():
+    with pytest.raises(InvalidArchive):
+        fetch(ok(gzip.compress(_three_files_raw() + b"X" * 600)))
+
+
+def test_trailing_garbage_after_gzip_member_rejected():
+    with pytest.raises(InvalidArchive):
+        fetch(ok(gzip.compress(_three_files_raw()) + b"GARBAGE" * 50))
+
+
+def test_trailing_nuls_are_accepted():
+    res = fetch(ok(gzip.compress(_three_files_raw() + bytes(50_000))))
+    assert [f.path for f in res.files] == ["a", "b", "c"]
+
+
+FULL = "fedcba9876543210fedcba9876543210fedcba98"
+
+
+def test_sha_prefers_pax_global_comment():
+    res = fetch(ok(make_tar([(f"{TOP}/a", "file", b"1")], global_sha=FULL)))
+    assert res.commit_sha == FULL
+
+
+def test_sha_falls_back_to_folder_when_comment_not_full_sha():
+    for bad in ("abc", "z" * 40, FULL + "0"):
+        res = fetch(ok(make_tar([(f"{TOP}/a", "file", b"1")], global_sha=bad)))
+        assert res.commit_sha == SHA[:7]
