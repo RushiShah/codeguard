@@ -10,7 +10,13 @@ from app.api.projects import ProjectOut, _get_project
 from app.auth import require_user
 from app.config import Settings, get_settings
 from app.db import get_session
-from app.models import Project, PullRequest, PullRequestFile, PullRequestRevision
+from app.models import (
+    Project,
+    PullRequest,
+    PullRequestFile,
+    PullRequestRevision,
+    RevisionAnalysis,
+)
 from app.org import get_or_create_default_org
 from app.review.jobs import enqueue
 
@@ -76,6 +82,19 @@ class FileOut(BaseModel):
 
 class FileWithPatchOut(FileOut):
     patch: str | None
+
+
+class AnalysisOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    revision_id: uuid.UUID
+    status: str
+    risk_level: str
+    risk_reasons: list
+    changed_symbols: list
+    impacts: list
+    stats: dict
+    created_at: datetime
 
 
 def _github_project(session: Session, project_id: uuid.UUID) -> Project:
@@ -198,3 +217,26 @@ def list_revision_files(
     )
     model = FileWithPatchOut if include_patch else FileOut
     return [model.model_validate(f) for f in files]
+
+
+@router.get("/revisions/{revision_id}/analysis", response_model=AnalysisOut)
+def get_revision_analysis(
+    revision_id: uuid.UUID, session: Session = Depends(get_session)
+) -> RevisionAnalysis:
+    """Stored regression-risk analysis. 404 "revision not found" / "no analysis yet"."""
+    org = get_or_create_default_org(session)
+    rev = session.scalars(
+        select(PullRequestRevision).where(
+            PullRequestRevision.id == revision_id, PullRequestRevision.organization_id == org.id
+        )
+    ).first()
+    if rev is None:
+        raise HTTPException(status_code=404, detail="revision not found")
+    analysis = session.scalars(
+        select(RevisionAnalysis).where(
+            RevisionAnalysis.revision_id == rev.id, RevisionAnalysis.organization_id == org.id
+        )
+    ).first()
+    if analysis is None:
+        raise HTTPException(status_code=404, detail="no analysis yet")
+    return analysis

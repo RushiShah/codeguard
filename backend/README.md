@@ -99,7 +99,9 @@ example `too_large`, `unsafe_path`, `path_collision`); `stack.skipped_count` is 
 Plan 2A adds pull request **intake**: a background worker polls GitHub for open pull requests
 of projects that opted in, records each head commit as a revision, stores the changed files,
 patches and changed line ranges, and takes a full snapshot of the head commit (reusing the
-Plan 1 snapshot and stack detection). There is no analysis, no AI and no comment posting yet.
+Plan 1 snapshot and stack detection). Plan 2A itself does no analysis; regression-risk
+analysis is added by Plan 2B (see [Regression risk (Plan 2B)](#regression-risk-plan-2b)).
+There is no AI and no comment posting yet.
 
 **Enable review on a project** (GitHub projects only):
 
@@ -141,7 +143,9 @@ gives no patch); and a head-commit snapshot per revision.
 - Fork pull requests: the head snapshot is fetched as the tarball of the **base** repository
   at the head SHA, which assumes GitHub serves fork commits that way. This is unverified until
   tried with a real token; the fallback `refs/pull/<n>/head` is not implemented.
-- No analysis, AI review or comment posting yet (Plans 2B-2D and 3).
+- Regression-risk analysis arrives in Plan 2B (see
+  [Regression risk (Plan 2B)](#regression-risk-plan-2b)); AI review and comment posting are
+  not done yet (Plans 2C-2D and 3).
 - On Windows the worker only shuts down gracefully on Ctrl+C. `start.ps1` stops it with
   `taskkill /PID <id> /T /F` (the whole process tree), which kills it; that is acceptable
   because interrupted jobs are recovered through the stale-lock path. Closing the console
@@ -158,6 +162,107 @@ gives no patch); and a head-commit snapshot per revision.
   request. PR snapshots (`source_ref` starting with `pr:`) appear in
   `GET /projects/{id}/snapshots`.
 - A hard kill in the middle of an ingest can leave an orphaned snapshot directory in the store.
+
+## Regression risk (Plan 2B)
+
+When a revision becomes `ready`, the worker queues an `analyze_revision` job. It parses the
+head snapshot's code files (tree-sitter), finds the **changed symbols** (functions, methods,
+classes; removed or renamed ones by comparing against the base version of each changed file,
+fetched through the GitHub contents API), walks the **blast radius** (callers of those
+symbols and their callers, two levels deep, and whether tests reference them), and assigns a **risk
+level** of `low`, `medium`, `high` or `unknown` with plain-language reasons. Nothing is sent
+to an AI.
+
+The result is **evidence, not a guarantee**. The call graph is best-effort and
+**name-matched**: a call to `helper` counts as a caller of every symbol named `helper`,
+without import resolution. An impact is flagged `ambiguous` when the name is common (`get`,
+`run`, `__init__`, ...), several symbols share it, or a removed name still exists elsewhere.
+
+**Rules** (first match wins):
+
+- `high`: a removed or signature-changed public symbol that still has a caller, or any changed
+  symbol with at least `risk_high_callers` (10) callers. Ambiguous names never raise to high.
+- `medium`: at least `risk_medium_callers` (3) callers and no test reaches it; a public
+  signature change; a removed symbol with a caller; an ambiguous name with at least
+  `risk_medium_callers` callers; or a changed migration file (`migrations/`,
+  `alembic/versions/`, `database/migrations/`, `*.sql`).
+- `unknown`: code files changed but none of them could be parsed, **or** the result would be
+  `low` but the analysis is incomplete (see below).
+- `low`: everything else (no code files changed, no changed functions or classes, no
+  callers, or callers below thresholds), and only when the analysis is complete.
+
+**Incomplete analysis.** Each of these is a gap, listed as its own reason:
+the base version of a changed code file could not be fetched or parsed (deleted code can't be
+detected; `stats.base_files_unavailable`); base files skipped by `MAX_BASE_FILES` or a rate
+limit (`stats.base_files_skipped`); a changed code file not analyzed (size, file limit,
+unreadable or parse error); a truncated PR file list or patch (`stats.pr_files_truncated`);
+and renamed code files (importers of the old path are not checked). With any gap a would-be
+`low` becomes `unknown`. `medium` and `high` stay as they are (they rest on positive
+evidence) but still list the gaps, so a partial result says it is partial.
+
+**Settings** (`.env`, upper case): `RISK_HIGH_CALLERS` (10), `RISK_MEDIUM_CALLERS` (3),
+`MAX_INDEX_FILES` (20000 files parsed per snapshot), `MAX_INDEX_FILE_BYTES` (1 MB per file,
+also the base-file size cap) and `MAX_BASE_FILES` (100 base files fetched per analysis).
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/revisions/{id}/analysis` | 404 `revision not found` or `no analysis yet` |
+
+```json
+{
+  "revision_id": "b3b17772-3e65-41a6-b2be-c052cc9b6c21",
+  "status": "ready",
+  "risk_level": "high",
+  "risk_reasons": [
+    "removed public symbol helper (lib.py) has 1 caller",
+    "call graph is name-matched and best-effort"
+  ],
+  "changed_symbols": [
+    {"qualname": "helper", "name": "helper", "kind": "function", "path": "lib.py",
+     "change": "removed", "is_public": true, "start_line": 1, "end_line": 2}
+  ],
+  "impacts": [
+    {"symbol": {"qualname": "helper", "path": "lib.py", "change": "removed", "...": "..."},
+     "callers": [{"path": "app.py", "line": 5, "caller": "run_app", "depth": 1,
+                  "is_test": false}],
+     "caller_count": 1, "tested": false, "ambiguous": false}
+  ],
+  "stats": {"files_indexed": 2, "files_skipped_size": 0, "files_skipped_limit": 0,
+            "files_unreadable": 0, "parse_errors": 0, "base_files_fetched": 1,
+            "base_files_skipped": 0, "base_files_unavailable": 0,
+            "pr_files_truncated": false, "changed_symbols_total": 1, "impacts_total": 1},
+  "created_at": "2026-11-23T12:38:17.285946Z"
+}
+```
+
+**Known limits**
+
+- Dart support depends on a less mature grammar; expect more missed symbols there.
+- No framework awareness: Laravel routes, WordPress hooks, dependency injection, decorators
+  and string-based registration are not seen as callers.
+- Dynamic dispatch (method calls through a variable, reflection, `getattr`, callbacks) is
+  invisible to name matching beyond the bare name.
+- Analysis only re-runs when a revision is re-ingested; changes elsewhere in the repository do
+  not refresh an existing analysis.
+- Base files are fetched for at most `MAX_BASE_FILES` changed files; beyond that, removed
+  symbols in the remaining files are not detected (`stats.base_files_skipped`). A base file
+  that cannot be fetched falls back to the changed line ranges
+  (`stats.base_files_unavailable`); either gap turns a would-be `low` into `unknown`. A
+  GitHub authentication error instead fails the analysis job (no analysis is stored).
+- `tested` is name-matched too: a test that calls an unrelated function with the same name
+  counts, and then suppresses the "untested" `medium`.
+- Only functions, methods and classes are tracked. Edits to top-level code, constants,
+  class fields or imports produce no changed symbol (the reason says so).
+- `pr_files_truncated` is set when the PR file list was cut at `MAX_PR_FILES` (or GitHub's
+  cap), a file entry was dropped, or a patch was too big to store; it cannot tell these apart,
+  so all of them count as a gap.
+- A permanently failed analysis job (for example a final authentication error, or retries
+  exhausted) stores no analysis row, so the API keeps answering `no analysis yet`.
+- Changed files are indexed first, so the `MAX_INDEX_FILES` limit skips unchanged files
+  before changed ones; callers in skipped files are still missed.
+- An analysis job queued before review was turned off for the project does nothing.
+- Each analysis re-parses the whole head snapshot, so cost grows with repository size. The
+  worker logs the duration, files indexed and bytes read for each analysis.
 
 ## Known limits
 

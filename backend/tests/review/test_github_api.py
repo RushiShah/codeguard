@@ -385,3 +385,109 @@ def test_github_file_cap_marks_truncated():
 
     files, trunc = api(h).list_pull_files("o/r", 7, 5000)
     assert len(files) == 3000 and trunc is True
+
+
+# ---- get_file ----
+import base64 as _b64
+
+SHA40 = "c" * 40
+
+
+def file_resp(data=b"print(1)\n", **over):
+    enc = _b64.encodebytes(data).decode()  # embeds newlines like GitHub
+    d = {"type": "file", "encoding": "base64", "size": len(data), "content": enc}
+    d.update(over)
+    return d
+
+
+def test_get_file_decodes_base64_with_newlines():
+    data = b"x = 1\n" * 50
+    assert api(lambda r: js(file_resp(data))).get_file("o/r", "a.py", SHA40, 10000) == data
+
+
+def test_get_file_url_quotes_path_and_ref():
+    seen = []
+
+    def h(r):
+        seen.append(r)
+        return js(file_resp())
+
+    api(h).get_file("o/r", "dir/my file#1.py", SHA40, 1000)
+    u = seen[0].url
+    assert u.raw_path.decode().startswith("/repos/o/r/contents/dir/my%20file%231.py?")
+    assert u.params.get("ref") == SHA40
+    assert seen[0].headers["authorization"] == f"Bearer {TOKEN}"
+
+
+def test_get_file_404_none():
+    assert api(lambda r: R(404)).get_file("o/r", "a.py", SHA40, 1000) is None
+
+
+def test_get_file_list_response_none():
+    assert api(lambda r: js([{"name": "x"}])).get_file("o/r", "d", SHA40, 1000) is None
+
+
+def test_get_file_non_file_type_none():
+    assert api(lambda r: js(file_resp(type="symlink"))).get_file("o/r", "a", SHA40, 1000) is None
+
+
+def test_get_file_size_over_max_none():
+    assert api(lambda r: js(file_resp(b"x" * 100))).get_file("o/r", "a", SHA40, 99) is None
+    assert api(lambda r: js(file_resp(b"x" * 100))).get_file("o/r", "a", SHA40, 100) == b"x" * 100
+
+
+def test_get_file_lying_size_decoded_over_max_none():
+    assert api(lambda r: js(file_resp(b"x" * 100, size=1))).get_file("o/r", "a", SHA40, 50) is None
+
+
+@pytest.mark.parametrize("enc", ["none", "", None, "utf-8"])
+def test_get_file_non_base64_none(enc):
+    assert api(lambda r: js(file_resp(encoding=enc, content=""))).get_file("o/r", "a", SHA40, 1000) is None
+
+
+@pytest.mark.parametrize("content", ["!!!notbase64!!!", "abc", 5, None])
+def test_get_file_bad_base64_none(content):
+    assert api(lambda r: js(file_resp(content=content, size=3))).get_file("o/r", "a", SHA40, 1000) is None
+
+
+@pytest.mark.parametrize("size", [None, "3", True, -1])
+def test_get_file_bad_size_none(size):
+    assert api(lambda r: js(file_resp(size=size))).get_file("o/r", "a", SHA40, 1000) is None
+
+
+def test_get_file_rate_limited_propagates():
+    a = api(lambda r: R(403, headers={"x-ratelimit-remaining": "0"}))
+    with pytest.raises(GitHubRateLimited) as ei:
+        a.get_file("o/r", "a.py", SHA40, 1000)
+    assert TOKEN not in str(ei.value) and TOKEN not in repr(ei.value)
+
+
+def test_get_file_bad_inputs_make_no_request():
+    calls = []
+
+    def h(r):
+        calls.append(r)
+        return js(file_resp())
+
+    a = api(h)
+    for repo, path, ref, mx in [
+        ("bad repo", "a.py", SHA40, 10),
+        ("o/r", "a.py", "main", 10),
+        ("o/r", "a.py", "C" * 40, 10),
+        ("o/r", "a.py", "c" * 39, 10),
+        ("o/r", "a.py", "c" * 41 , 10),
+        ("o/r", "a.py", None, 10),
+        ("o/r", "", SHA40, 10),
+        ("o/r", "a" + chr(0) + "b", SHA40, 10),
+        ("o/r", "../etc/passwd", SHA40, 10),
+        ("o/r", "a/../b", SHA40, 10),
+        ("o/r", "a/..", SHA40, 10),
+        ("o/r", "a" * 1025, SHA40, 10),
+        ("o/r", None, SHA40, 10),
+        ("o/r", "a.py", SHA40, 0),
+        ("o/r", "a.py", SHA40, True),
+    ]:
+        with pytest.raises(ValueError) as ei:
+            a.get_file(repo, path, ref, mx)
+        assert TOKEN not in str(ei.value)
+    assert calls == []

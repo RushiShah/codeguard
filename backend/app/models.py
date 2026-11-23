@@ -150,10 +150,35 @@ class PullRequestFile(_Common, Base):
     changed_ranges: Mapped[list] = mapped_column(JSON, default=list)
 
 
+class RevisionAnalysis(_Common, Base):
+    __tablename__ = "revision_analyses"
+    __table_args__ = (
+        UniqueConstraint("revision_id", name="uq_revision_analyses_revision_id"),
+        CheckConstraint("status in ('ready','failed')", name="ck_revision_analyses_status"),
+        CheckConstraint(
+            "risk_level in ('low','medium','high','unknown')",
+            name="ck_revision_analyses_risk_level",
+        ),
+    )
+
+    revision_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("pull_request_revisions.id"), index=True
+    )
+    status: Mapped[str] = mapped_column(String(16))
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    risk_level: Mapped[str] = mapped_column(String(16))
+    risk_reasons: Mapped[list] = mapped_column(JSON, default=list)
+    changed_symbols: Mapped[list] = mapped_column(JSON, default=list)
+    impacts: Mapped[list] = mapped_column(JSON, default=list)
+    stats: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
 class Job(_Common, Base):
     __tablename__ = "jobs"
     __table_args__ = (
-        CheckConstraint("kind in ('poll_project','ingest_revision')", name="ck_jobs_kind"),
+        CheckConstraint(
+            "kind in ('poll_project','ingest_revision','analyze_revision')", name="ck_jobs_kind"
+        ),
         CheckConstraint("status in ('queued','running','done','failed')", name="ck_jobs_status"),
         Index(
             "uq_jobs_active_kind_dedupe_key",

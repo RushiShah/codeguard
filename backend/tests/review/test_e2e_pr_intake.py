@@ -219,7 +219,9 @@ def test_e2e_fork_pr_flow(env, caplog):
         assert len(get(f"/pulls/{pull['id']}")["revisions"]) == 1
         with sf() as s:
             kinds = sorted(s.scalars(sa.select(Job.kind)))
-            assert kinds == ["ingest_revision", "poll_project", "poll_project"]
+            assert kinds == [
+                "analyze_revision", "ingest_revision", "poll_project", "poll_project"
+            ]
 
         # Force-push: a new head SHA creates revision 2, revision 1 stays.
         fake.sha = SHA2
