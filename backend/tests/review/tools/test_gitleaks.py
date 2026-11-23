@@ -71,6 +71,7 @@ def test_spec_args_exact():
         "--report-format", "json",
         "--report-path", "/dev/stdout",
         "--max-target-megabytes", "1",
+        "--gitleaks-ignore-path", "/rules/empty",
     ]
 
 
@@ -83,10 +84,13 @@ def test_spec_args_security_properties():
     assert "--no-git" not in args
     assert args[:2] == ["dir", "/src"]
     paths = [a for a in args if a.startswith("/")]
-    assert paths == ["/src", "/rules/gitleaks.toml", "/dev/stdout"]
+    assert paths == ["/src", "/rules/gitleaks.toml", "/dev/stdout", "/rules/empty"]
+    # The ignore file comes from our (empty) rules mount, never the working dir or repo.
+    i = args.index("--gitleaks-ignore-path")
+    assert args[i + 1] == "/rules/empty"
+    assert args.count("--gitleaks-ignore-path") == 1
     # The only scan target is /src: no other repo path, no -c/-i/-b overrides.
-    overrides = ("-c", "-i", "--gitleaks-ignore-path", "-b", "--baseline-path")
-    for flag in (*overrides, "--follow-symlinks"):
+    for flag in ("-c", "-i", "-b", "--baseline-path", "--follow-symlinks"):
         assert flag not in args
 
 
@@ -170,9 +174,18 @@ def test_secret_with_backslash_is_redacted():
     assert f.snippet == "k = '***REDACTED***'"
 
 
-def test_missing_or_non_string_secret_keeps_match():
-    [f] = _parse([_leak(Secret=None, Match="token = REDACTED")])
-    assert f.snippet == "token = REDACTED"
+@pytest.mark.parametrize("secret", ["", None, 5, ["x"], "MISSING"])
+def test_no_usable_secret_gives_empty_snippet(secret):
+    # Match contains the secret by construction: without a Secret to redact, store nothing.
+    leak = _leak(Line="API_KEY = " + FAKE_SECRET)
+    if secret == "MISSING":
+        del leak["Secret"]
+    else:
+        leak["Secret"] = secret
+    [f] = _parse([leak])
+    assert f.snippet == ""
+    assert f.rule_id == "generic-api-key"
+    assert f.path == "app/settings.py"
 
 
 # --- parse: paths and lines -------------------------------------------------------------

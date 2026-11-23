@@ -39,6 +39,8 @@ _ARGS = (
     "--report-format", "json",
     "--report-path", "/dev/stdout",
     "--max-target-megabytes", "1",
+    # Default "." (the container cwd) would be read too; point it at our empty file.
+    "--gitleaks-ignore-path", "/rules/empty",
 )
 _TITLE_MAX = 512
 _TEXT_MAX = 2000
@@ -92,9 +94,13 @@ class GitleaksAdapter:
         raw = line if isinstance(line, str) and line else item.get("Match")
         raw = raw if isinstance(raw, str) else ""
         secret = item.get("Secret")
-        secrets = [secret] if isinstance(secret, str) else []
-        # Redact (all secrets in one call) before truncating, so a cut can't hide a secret.
-        snippet = bounded(redact(raw, secrets), _TEXT_MAX)
+        if isinstance(secret, str) and secret:
+            # Redact (all secrets in one call) before truncating, so a cut can't hide one.
+            snippet = bounded(redact(raw, [secret]), _TEXT_MAX)
+        else:
+            # Fail closed: the Match contains the secret by construction, and with no
+            # Secret to redact we cannot tell which part it is, so store nothing.
+            snippet = ""
 
         description = bounded(item.get("Description"), _TEXT_MAX)
         return ToolFinding(
