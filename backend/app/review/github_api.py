@@ -243,7 +243,7 @@ class GitHubApi:
         bad = False
         try:
             parsed = json.loads(body)
-        except ValueError:
+        except (ValueError, RecursionError):
             bad = True
         if bad:
             raise GitHubUnavailable("GitHub returned invalid JSON")
@@ -262,7 +262,8 @@ class GitHubApi:
             if status == 304:
                 return PullsPage(True, [], etag)
             if page == 0:
-                first_etag = headers.get("etag")
+                raw_etag = headers.get("etag")
+                first_etag = raw_etag if raw_etag and _ETAG_RE.fullmatch(raw_etag) else None
             if not isinstance(data, list):
                 raise GitHubUnavailable(_BAD_SHAPE)
             pulls.extend(_parse_pull(item) for item in data)
@@ -292,8 +293,9 @@ class GitHubApi:
             files.extend(_parse_file(item) for item in data)
             url = _next_link(headers.get("link"))
             if len(files) >= max_files:
-                truncated = len(files) > max_files or url is not None
+                truncated = len(files) > max_files or url is not None or len(files) >= _GITHUB_FILE_CAP
                 return files[:max_files], truncated
             if url is None:
-                return files, False
+                # GitHub silently stops at its cap with no next link.
+                return files, len(files) >= _GITHUB_FILE_CAP
         raise GitHubUnavailable("too many pages of changed files")

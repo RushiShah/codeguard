@@ -344,3 +344,35 @@ def test_token_not_in_object_reprs():
     f = api(lambda r: js([file_json()])).list_pull_files("o/r", 7, 5)
     assert TOKEN not in repr(f)
     assert TOKEN not in json.dumps([dataclasses.asdict(p) for p in page.pulls])
+
+
+def test_deeply_nested_json_is_unavailable():
+    body = b"[" * 200000 + b"]" * 200000
+    a = api(lambda r: R(200, content=body))
+    for call in (
+        lambda: a.get_pull("o/r", 7),
+        lambda: a.list_open_pulls("o/r"),
+        lambda: a.list_pull_files("o/r", 7, 10),
+    ):
+        with pytest.raises(GitHubUnavailable) as ei:
+            call()
+        assert ei.value.__context__ is None
+
+
+def test_invalid_response_etag_dropped():
+    for bad in (('"' + "a" * 300 + '"').encode(), b"caf" + bytes([233])):
+        a = api(lambda r, bad=bad: R(200, content=b"[]", headers={"etag": bad}))
+        page = a.list_open_pulls("o/r")
+        assert page.etag is None
+        a.list_open_pulls("o/r", etag=page.etag)
+
+
+def test_github_file_cap_marks_truncated():
+    def h(r):
+        page = int(r.url.params.get("page", "1"))
+        data = [file_json(f"f{page}_{i}.py") for i in range(100)]
+        link = {"link": f'<https://api.github.com/repos/o/r/pulls/7/files?per_page=100&page={page + 1}>; rel="next"'} if page < 30 else {}
+        return js(data, headers=link)
+
+    files, trunc = api(h).list_pull_files("o/r", 7, 5000)
+    assert len(files) == 3000 and trunc is True
