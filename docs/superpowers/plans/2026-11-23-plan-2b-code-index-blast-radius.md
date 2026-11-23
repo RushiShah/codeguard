@@ -174,7 +174,7 @@ The `tree-sitter-dart` 0.1.0 grammar is the least proven of the five. **Step 1 i
 - Produces:
   - `extract_file(path: str, data: bytes) -> FileIndex | None` — None for unsupported extension or NUL byte in the first 8 KB (binary); sets `parse_error` from `parse(...)`.
   - `is_test_path(path: str) -> bool` — true when any directory segment is `tests`, `test`, `__tests__`, `spec`, `specs`, or the file name matches `test_*.py`, `*_test.py`, `*.test.(js|jsx|ts|tsx)`, `*.spec.(js|jsx|ts|tsx)`, `*Test.php`, `*_test.dart` (case-insensitive on the directory part only).
-  - `CodeIndex` with fields `files: dict[str, FileIndex]`, `stats: IndexStats(files_indexed: int, files_skipped_size: int, files_skipped_limit: int, parse_errors: int)`, and methods `symbols_named(name: str) -> list[Symbol]`, `references_to(name: str) -> list[Reference]` (non-import references only), `test_references_to(name: str) -> list[Reference]`.
+  - `CodeIndex` with fields `files: dict[str, FileIndex]`, `stats: IndexStats(files_indexed: int, files_skipped_size: int, files_skipped_limit: int, files_unreadable: int, parse_errors: int)`, and methods `symbols_named(name: str) -> list[Symbol]`, `references_to(name: str) -> list[Reference]` (non-import references only), `test_references_to(name: str) -> list[Reference]`.
   - `build_index(read: Callable[[str], bytes], files: Iterable[tuple[str, int, bool]], settings: Settings) -> CodeIndex` — `files` yields `(path, size_bytes, is_binary)`; `read(path)` returns content.
 - Config (`app/config.py`): `max_index_files: int = 20_000`, `max_index_file_bytes: int = 1_000_000`, `max_base_files: int = 100`, `risk_high_callers: int = 10`, `risk_medium_callers: int = 3`.
 
