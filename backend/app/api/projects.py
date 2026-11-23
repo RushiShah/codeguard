@@ -113,6 +113,7 @@ class ProjectOut(BaseModel):
     source_type: str
     github_repo: str | None
     privacy_mode: str
+    review_enabled: bool
     created_at: datetime
 
 

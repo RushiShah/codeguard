@@ -7,6 +7,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.projects import UPLOAD_OVERHEAD
 from app.api.projects import router as projects_router
+from app.api.pulls import router as pulls_router
 from app.auth import AuthError, authenticate
 from app.auth import router as auth_router
 from app.config import Settings, get_settings
@@ -95,6 +96,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
     app.include_router(auth_router)
     app.include_router(projects_router)
+    app.include_router(pulls_router)
 
     @app.get("/health")
     def health() -> dict[str, str]:
