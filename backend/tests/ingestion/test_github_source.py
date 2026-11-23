@@ -680,3 +680,16 @@ def test_drain_fails_closed_if_tarfile_internals_change(monkeypatch):
     monkeypatch.setattr(tarfile.TarFile, "next", nxt)
     with pytest.raises(InvalidArchive, match="unsupported tarfile internals"):
         fetch(ok(files(("a", b"1"))))
+
+
+def test_400_char_path_fetched():
+    path = "/".join(["d" * 100] * 3 + ["f" * 96])
+    sha, got, skipped = fetch(ok(files((path, b"deep"))))
+    assert [f.path for f in got] == [path] and skipped == []
+
+
+def test_1025_char_path_rejected():
+    path = "/".join(["d" * 200] * 5 + ["e" * 20])
+    assert len(path) == 1025
+    with pytest.raises(UnsafeArchive):
+        fetch(ok(files((path, b"x"))))

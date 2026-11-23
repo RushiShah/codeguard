@@ -1,7 +1,7 @@
 import re
 from typing import Literal
 
-MAX_PATH_LEN = 4096
+MAX_PATH_LEN = 1024  # matches SnapshotFile.path String(1024)
 MAX_SEGMENT_LEN = 255
 _BACKSLASH = chr(92)
 _DRIVE = re.compile(r"^[A-Za-z]:")

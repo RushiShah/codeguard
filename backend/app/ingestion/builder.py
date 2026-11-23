@@ -14,6 +14,7 @@ IGNORED_DIRS = frozenset(
     {".git", "node_modules", "vendor", ".dart_tool", "build", "dist", "__pycache__"}
 )
 _BINARY_WINDOW = 8192
+MAX_SKIPPED_LISTED = 1000  # skipped_paths is capped; skipped_count holds the true total
 log = logging.getLogger(__name__)
 
 
@@ -80,6 +81,10 @@ def build_snapshot(
                 if entry not in skipped_paths:
                     skipped_paths.append(entry)
                 continue
+            except FileExistsError:
+                # An alias (8.3 short name, case-insensitive dir) of an already stored file.
+                skipped_paths.append({"path": f.path, "reason": "path_collision"})
+                continue
             contents[f.path] = f.data
             total_bytes += len(f.data)
             session.add(
@@ -94,7 +99,11 @@ def build_snapshot(
             )
 
         detected = detect_stack(list(contents), contents.__getitem__)
-        snapshot.stack = {**detected, "skipped_paths": skipped_paths}
+        snapshot.stack = {
+            **detected,
+            "skipped_paths": skipped_paths[:MAX_SKIPPED_LISTED],
+            "skipped_count": len(skipped_paths),
+        }
         snapshot.file_count = len(contents)
         snapshot.total_bytes = total_bytes
         session.flush()

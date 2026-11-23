@@ -104,7 +104,9 @@ def test_incoming_skipped_not_duplicated(session, store, project):
 def test_empty_file_list(session, store, project):
     snap = build_snapshot(session, store, project, "r", [])
     assert snap.file_count == 0 and snap.total_bytes == 0 and snap.status == "ready"
-    assert snap.stack == {"ecosystems": [], "frameworks": [], "skipped_paths": []}
+    assert snap.stack == {
+        "ecosystems": [], "frameworks": [], "skipped_paths": [], "skipped_count": 0,
+    }
 
 
 def test_detect_stack_called_with_stored_paths_only(session, store, project, monkeypatch):
@@ -203,6 +205,8 @@ def test_db_failure_is_all_or_nothing(session, store, project, tmp_path, monkeyp
 def test_unique_violation_rolls_back_cleanly(session, store, project, tmp_path, monkeypatch):
     # Bypass the duplicate pre-check to force a real UNIQUE violation from Postgres.
     monkeypatch.setattr(builder_mod, "_check_duplicates", lambda files: None)
+    # put would now report the repeat as a path collision; make it a no-op to reach the DB.
+    monkeypatch.setattr(store, "put", lambda *a: None)
     with pytest.raises(IntegrityError):
         build_snapshot(session, store, project, "r", [rf("a.py"), rf("a.py")])
     monkeypatch.undo()
@@ -256,6 +260,8 @@ def test_cleanup_rollback_failure_does_not_mask_original(
     session, store, project, monkeypatch, caplog
 ):
     monkeypatch.setattr(builder_mod, "_check_duplicates", lambda files: None)
+    # put would now report the repeat as a path collision; make it a no-op to reach the DB.
+    monkeypatch.setattr(store, "put", lambda *a: None)
     real_begin = session.begin_nested
 
     def begin():
@@ -279,4 +285,91 @@ def test_builder_stores_detected_stack_for_laravel(session, store, project):
     files = [rf("artisan", b"#!/usr/bin/env php"), rf("composer.json", composer),
              rf("app/Models/User.php", b"<?php")]
     snap = build_snapshot(session, store, project, "r", files)
-    assert snap.stack == {"ecosystems": ["php"], "frameworks": ["laravel"], "skipped_paths": []}
+    assert snap.stack == {
+        "ecosystems": ["php"], "frameworks": ["laravel"], "skipped_paths": [], "skipped_count": 0,
+    }
+
+
+def test_file_exists_error_skips_file_as_path_collision(session, store, project, monkeypatch):
+    real_put = store.put
+
+    def put(sid, path, data):
+        if path == "b.txt":
+            raise FileExistsError(path)
+        real_put(sid, path, data)
+
+    monkeypatch.setattr(store, "put", put)
+    incoming = [{"path": "big.bin", "reason": "too_large"}]
+    snap = build_snapshot(
+        session, store, project, "r", [rf("a.txt", b"aa"), rf("b.txt", b"bbb"), rf("c.txt")],
+        incoming,
+    )
+    assert stored_paths(session, snap) == ["a.txt", "c.txt"]
+    assert snap.file_count == 2 and snap.total_bytes == 3
+    assert snap.stack["skipped_paths"] == [
+        {"path": "big.bin", "reason": "too_large"},
+        {"path": "b.txt", "reason": "path_collision"},
+    ]
+    assert snap.stack["skipped_count"] == 2
+
+
+def test_other_oserror_still_fails_whole_snapshot(session, store, project, monkeypatch, tmp_path):
+    real_put = store.put
+
+    def put(sid, path, data):
+        if path == "b.txt":
+            raise PermissionError(path)
+        real_put(sid, path, data)
+
+    monkeypatch.setattr(store, "put", put)
+    with pytest.raises(PermissionError):
+        build_snapshot(session, store, project, "r", [rf("a.txt"), rf("b.txt")])
+    assert session.scalars(select(Snapshot)).all() == []
+    root = tmp_path / "store"
+    assert not root.exists() or not any(root.iterdir())
+
+
+def _short_names_available(tmp_path) -> bool:
+    import ctypes
+    import os
+
+    if os.name != "nt":
+        return False
+    probe = tmp_path / "shortnameprobefile.txt"
+    probe.write_bytes(b"x")
+    buf = ctypes.create_unicode_buffer(512)
+    n = ctypes.windll.kernel32.GetShortPathNameW(str(probe), buf, 512)
+    return bool(n) and buf.value.lower() != str(probe).lower()
+
+
+def test_windows_8_3_alias_is_skipped_not_overwritten(session, store, project, tmp_path):
+    if not _short_names_available(tmp_path):
+        pytest.skip("volume does not generate 8.3 short names")
+    files = [
+        rf("longfilename.txt", b"original"), rf("LONGFI~1.TXT", b"alias"),
+        rf("longdirectoryname/a.txt", b"dir-original"), rf("LONGDI~1/a.txt", b"dir-alias"),
+    ]
+    snap = build_snapshot(session, store, project, "r", files)
+    assert store.get(snap.id, "longfilename.txt") == b"original"
+    assert store.get(snap.id, "longdirectoryname/a.txt") == b"dir-original"
+    reasons = {(e["path"], e["reason"]) for e in snap.stack["skipped_paths"]}
+    assert ("LONGFI~1.TXT", "path_collision") in reasons
+    assert ("LONGDI~1/a.txt", "path_collision") in reasons
+    assert stored_paths(session, snap) == ["longdirectoryname/a.txt", "longfilename.txt"]
+    assert snap.file_count == 2
+
+
+@pytest.mark.parametrize("n,listed", [(1000, 1000), (1001, 1000)])
+def test_skipped_paths_capped_at_1000(session, store, project, n, listed):
+    incoming = [{"path": f"f{i}.bin", "reason": "too_large"} for i in range(n)]
+    snap = build_snapshot(session, store, project, "r", [rf("a.py")], incoming)
+    assert len(snap.stack["skipped_paths"]) == listed
+    assert snap.stack["skipped_paths"][0] == {"path": "f0.bin", "reason": "too_large"}
+    assert snap.stack["skipped_count"] == n
+
+
+def test_skipped_count_counts_builder_skips_beyond_cap(session, store, project):
+    incoming = [{"path": f"f{i}.bin", "reason": "too_large"} for i in range(1000)]
+    snap = build_snapshot(session, store, project, "r", [rf(UNSAFE), rf("a.py")], incoming)
+    assert len(snap.stack["skipped_paths"]) == 1000
+    assert snap.stack["skipped_count"] == 1001

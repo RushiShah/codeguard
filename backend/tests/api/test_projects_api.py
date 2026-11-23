@@ -372,3 +372,37 @@ def test_unauthenticated_401_everywhere(client):
     ]
     for method, url, kw in calls:
         assert getattr(client, method)(url, **kw).status_code == 401, (method, url)
+
+
+
+# ---- path length ----
+
+def test_zip_with_1025_char_path_is_422_not_500(api, session, snap_dir):
+    p = mk_project(api)
+    before = count_snapshots(session)
+    name = "/".join(["d" * 200] * 5 + ["e" * 20])
+    assert len(name) == 1025
+    r = upload(api, p["id"], make_zip({name: b"x"}))
+    assert r.status_code == 422
+    assert r.json() == {"detail": "Archive contains unsafe entries"}
+    assert count_snapshots(session) == before
+    assert snap_dir_empty(snap_dir)
+
+
+def test_zip_with_400_char_path_builds_snapshot(api, snap_dir):
+    p = mk_project(api)
+    name = "/".join(["d" * 100] * 3 + ["f" * 96])
+    r = upload(api, p["id"], make_zip({name: b"deep", "top.txt": b"t"}))
+    assert r.status_code == 201, r.text
+    sid = uuid.UUID(r.json()["id"])
+    assert LocalSnapshotStore(snap_dir).get(sid, name) == b"deep"
+
+
+def test_github_with_400_char_path_builds_snapshot(api, fetcher, snap_dir):
+    p = mk_project(api, "github")
+    name = "/".join(["d" * 100] * 3 + ["f" * 96])
+    fetcher["result"] = FetchResult("c" * 40, [RawFile(name, b"deep")], [])
+    r = api.post(f"/projects/{p['id']}/snapshots/github", json={})
+    assert r.status_code == 201, r.text
+    sid = uuid.UUID(r.json()["id"])
+    assert LocalSnapshotStore(snap_dir).get(sid, name) == b"deep"

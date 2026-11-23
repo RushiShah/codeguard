@@ -75,3 +75,16 @@ SUP = [chr(0xB9), chr(0xB2), chr(0xB3)]
 )
 def test_more_reserved_names(name):
     assert safe_path(name) is None
+
+
+def test_path_length_limit_matches_db_column():
+    from app.ingestion.paths import MAX_PATH_LEN, classify_path
+
+    assert MAX_PATH_LEN == 1024
+    seg = "d" * 200
+    ok = "/".join([seg] * 5 + ["e" * 19])
+    assert len(ok) == 1024 and safe_path(ok) == ok
+    too_long = ok + "e"
+    assert len(too_long) == 1025
+    assert safe_path(too_long) is None
+    assert classify_path(too_long) == (None, "unsafe")

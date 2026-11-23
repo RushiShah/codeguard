@@ -1,7 +1,10 @@
+import os
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 from uuid import UUID
 import shutil
+
+from app.ingestion.paths import classify_path
 
 
 class SnapshotStore(Protocol):
@@ -10,6 +13,26 @@ class SnapshotStore(Protocol):
     def get(self, snapshot_id: UUID, rel_path: str) -> bytes: ...
 
     def delete_snapshot(self, snapshot_id: UUID) -> None: ...
+
+
+_BS = chr(92)
+_EXT = _BS * 2 + "?" + _BS
+
+
+def _fs(path: Path) -> str | Path:
+    """Filesystem form of an absolute, resolved path.
+
+    On Windows this is the extended-length form (long-path prefix; UNC-style prefix for
+    network shares) so paths beyond MAX_PATH (260) work; elsewhere the path is unchanged.
+    """
+    if os.name != "nt":
+        return path
+    text = str(path)
+    if text.startswith(_EXT):
+        return text
+    if text.startswith(_BS * 2):
+        return _EXT + "UNC" + _BS + text[2:]
+    return _EXT + text
 
 
 class LocalSnapshotStore:
@@ -22,6 +45,8 @@ class LocalSnapshotStore:
     def _resolve(self, snapshot_id: UUID, rel_path: str) -> Path:
         if not isinstance(rel_path, str) or not rel_path:
             raise ValueError("empty path")
+        if classify_path(rel_path)[1] != "ok":
+            raise ValueError(f"invalid path: {rel_path!r}")
         if "\x00" in rel_path or "\\" in rel_path or ":" in rel_path:
             raise ValueError(f"invalid path: {rel_path!r}")
         p = PurePosixPath(rel_path)
@@ -37,11 +62,15 @@ class LocalSnapshotStore:
 
     def put(self, snapshot_id: UUID, rel_path: str, data: bytes) -> None:
         target = self._resolve(snapshot_id, rel_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        os.makedirs(_fs(target.parent), exist_ok=True)
+        # Exclusive create: never truncate or overwrite, even through an alias
+        # (Windows 8.3 short names, case-insensitive directories).
+        with open(_fs(target), "xb") as fh:
+            fh.write(data)
 
     def get(self, snapshot_id: UUID, rel_path: str) -> bytes:
-        return self._resolve(snapshot_id, rel_path).read_bytes()
+        with open(_fs(self._resolve(snapshot_id, rel_path)), "rb") as fh:
+            return fh.read()
 
     def delete_snapshot(self, snapshot_id: UUID) -> None:
         base = self._snapshot_dir(snapshot_id)
@@ -49,4 +78,4 @@ class LocalSnapshotStore:
             base.unlink()
             return
         if base.is_dir() and base.resolve().parent == self.root:
-            shutil.rmtree(base)
+            shutil.rmtree(_fs(base.resolve()))

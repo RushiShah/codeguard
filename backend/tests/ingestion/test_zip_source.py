@@ -520,3 +520,16 @@ def test_zip64_ambiguous_locator_in_directory_tail_rejected_without_parsing(monk
     _no_parse(monkeypatch)
     with pytest.raises(InvalidArchive, match="ambiguous zip64 locator"):
         read_zip(data, BIG, 50)
+
+
+def test_400_char_path_read():
+    path = "/".join(["d" * 100] * 3 + ["f" * 96])
+    assert len(path) == 399
+    assert sorted(f.path for f in read([(path, b"x"), ("top.txt", b"y")])) == sorted([path, "top.txt"])
+
+
+def test_1025_char_path_rejected():
+    path = "/".join(["d" * 200] * 5 + ["e" * 20])
+    assert len(path) == 1025
+    with pytest.raises(UnsafeArchive):
+        read([(path, b"x")])
