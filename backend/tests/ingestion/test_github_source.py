@@ -409,6 +409,19 @@ def test_invalid_token_rejected_without_echo(token):
     assert token.strip() == "" or token not in str(ei.value)
 
 
+def _midstream_handler(req):
+    body = files(("a.bin", os.urandom(30_000)))
+
+    class Broken(httpx.SyncByteStream):
+        def __iter__(self):
+            yield body[:2000]
+            err = httpx.ReadError(f"connection reset {TOKEN}")
+            err._request = req
+            raise err
+
+    return httpx.Response(200, stream=Broken())
+
+
 def _error_cases(monkeypatch):
     """Yield (name, callable) triggering every error path."""
     def err_client(exc):
@@ -436,6 +449,10 @@ def _error_cases(monkeypatch):
         "too_large": lambda: (set_limits(monkeypatch, 100), fetch(ok(files(("a", bytes(5000))))))[1],
         "bad_repo": lambda: fetch(ok(b""), repo="a b"),
         "bad_ref": lambda: fetch(ok(b""), ref="a..b"),
+        "bad_redirect": lambda: fetch(client_for(lambda r: httpx.Response(302, headers={"location": "https://evil.example/x"}))),
+        "many_redirects": lambda: fetch(client_for(lambda r: httpx.Response(302, headers={"location": "https://codeload.github.com/x"}))),
+        "content_encoding": lambda: fetch(ok(files(("a", b"1")), {"content-encoding": "gzip"})),
+        "midstream": lambda: fetch(client_for(_midstream_handler)),
     }
 
 
@@ -453,7 +470,8 @@ def _chain(exc):
 @pytest.mark.parametrize(
     "case",
     ["401", "404", "403rl", "403", "429", "5xx", "network", "timeout", "http_redirect", "traversal", "dup",
-     "non_gzip", "badsha", "too_many", "too_large", "bad_repo", "bad_ref"],
+     "non_gzip", "badsha", "too_many", "too_large", "bad_repo", "bad_ref", "bad_redirect",
+     "many_redirects", "content_encoding", "midstream"],
 )
 def test_token_never_in_exception_text(case, monkeypatch):
     run = _error_cases(monkeypatch)[case]
@@ -468,7 +486,7 @@ def test_token_never_in_exception_text(case, monkeypatch):
             assert TOKEN not in repr(dict(req.headers))
 
 
-@pytest.mark.parametrize("case", ["network", "timeout"])
+@pytest.mark.parametrize("case", ["network", "timeout", "midstream"])
 def test_network_errors_leave_no_context(case, monkeypatch):
     with pytest.raises(GitHubUnavailable) as ei:
         _error_cases(monkeypatch)[case]()
@@ -532,7 +550,7 @@ def test_unportable_names_skipped_not_fatal(name):
     body = make_tar([(f"{TOP}/{name}", "file", b"1"), (f"{TOP}/ok.py", "file", b"2")])
     res = fetch(ok(body))
     assert [f.path for f in res.files] == ["ok.py"]
-    assert res.skipped == [{"path": show(f"{TOP}/{name}"), "reason": "unsupported_name"}]
+    assert res.skipped == [{"path": name, "reason": "unsupported_name"}]
 
 
 def test_unportable_names_are_not_registered_for_collisions():
@@ -648,3 +666,17 @@ def test_sha_falls_back_to_folder_when_comment_not_full_sha():
     for bad in ("abc", "z" * 40, FULL + "0"):
         res = fetch(ok(make_tar([(f"{TOP}/a", "file", b"1")], global_sha=bad)))
         assert res.commit_sha == SHA[:7]
+
+
+def test_drain_fails_closed_if_tarfile_internals_change(monkeypatch):
+    orig_next = tarfile.TarFile.next
+
+    def nxt(self):
+        member = orig_next(self)
+        if member is None:  # tar iteration over: simulate the read-ahead attribute being gone
+            self.fileobj.__dict__.pop("buf", None)
+        return member
+
+    monkeypatch.setattr(tarfile.TarFile, "next", nxt)
+    with pytest.raises(InvalidArchive, match="unsupported tarfile internals"):
+        fetch(ok(files(("a", b"1"))))

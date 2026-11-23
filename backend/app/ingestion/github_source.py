@@ -182,7 +182,7 @@ def _extract(chunks: Iterator[bytes], max_bytes: int, max_entries: int) -> Fetch
                     continue
                 if status == "unportable":
                     if not is_dir:
-                        skipped.append({"path": show(m.name), "reason": "unsupported_name"})
+                        skipped.append({"path": rest, "reason": "unsupported_name"})
                     continue
                 registry.add(rest, is_dir)
                 if is_dir:
@@ -207,7 +207,13 @@ def _extract(chunks: Iterator[bytes], max_bytes: int, max_entries: int) -> Fetch
             # tarfile stops at the first bad/zero header, so everything after the logical
             # end must be NUL padding and the gzip stream must end cleanly (CRC/trailer).
             # tf.fileobj.buf is tarfile's read-ahead of already-decompressed bytes.
-            if not _is_nul(getattr(tf.fileobj, "buf", b"")):
+            try:
+                readahead = tf.fileobj.buf  # type: ignore[union-attr]
+            except AttributeError:
+                readahead = None
+            if readahead is None:
+                raise InvalidArchive("unsupported tarfile internals")
+            if not _is_nul(readahead):
                 raise InvalidArchive("unexpected data after end of tar archive")
             while chunk := reader.read(65536):
                 if not _is_nul(chunk):
