@@ -100,8 +100,9 @@ def _canonicalize(archive: bytes, max_entries: int) -> tuple[bytes, int]:
 
     eocd = struct.pack("<4sHHHHIIH", _SIG_EOCD, 0, 0, min(count, 0xFFFF), min(count, 0xFFFF),
                        size_cd, offset_cd, 0)
-    # archive[:end] copies up to the capped (max_zip_bytes) archive once; acceptable.
-    return archive[:end] + eocd, count
+    # Single copy: the memoryview slice is free, join allocates canon once (archive is
+    # already in memory and capped by max_zip_bytes).
+    return b"".join((memoryview(archive)[:end], eocd)), count
 
 
 def read_zip(archive: bytes, max_bytes: int, max_entries: int) -> list[RawFile]:

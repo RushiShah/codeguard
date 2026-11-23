@@ -457,19 +457,20 @@ def _multiple_eocds():
 
 
 def _crafted_archives():
+    """name -> (archive, expected) where expected is "reads" or "rejects"."""
     return {
-        "classic": many_stored(4),
-        "empty": make_zip([]),
-        "classic_comment": _with_comment(many_stored(4), b"hello"),
-        "zip64_sentinel": to_zip64(many_stored(4), 4),
-        "zip64_real_classic": to_zip64_real_classic(many_stored(4)),
-        "stub_classic": b"STUB" * 50 + many_stored(4),
-        "stub_zip64": b"STUB" * 50 + to_zip64(many_stored(4), 4),
-        "fake_eocd_in_comment": _fake_eocd_in_comment(),
-        "multiple_eocds": _multiple_eocds(),
-        "hidden_zip64": poc_hidden_zip64(60),
-        "z64_extensible": z64_extensible_reloff(60),
-        "lying_count": lie_about_count(many_stored(30), 1),
+        "classic": (many_stored(4), "reads"),
+        "empty": (make_zip([]), "reads"),
+        "classic_comment": (_with_comment(many_stored(4), b"hello"), "reads"),
+        "zip64_sentinel": (to_zip64(many_stored(4), 4), "reads"),
+        "zip64_real_classic": (to_zip64_real_classic(many_stored(4)), "reads"),
+        "stub_classic": (b"STUB" * 50 + many_stored(4), "reads"),
+        "stub_zip64": (b"STUB" * 50 + to_zip64(many_stored(4), 4), "reads"),
+        "fake_eocd_in_comment": (_fake_eocd_in_comment(), "reads"),
+        "multiple_eocds": (_multiple_eocds(), "reads"),
+        "lying_count": (lie_about_count(many_stored(30), 1), "reads"),
+        "hidden_zip64": (poc_hidden_zip64(60), "rejects"),
+        "z64_extensible": (z64_extensible_reloff(60), "rejects"),
     }
 
 
@@ -477,9 +478,45 @@ def _crafted_archives():
 def test_zipfile_parses_exactly_the_walked_directory(case):
     from app.ingestion.zip_source import _canonicalize
 
-    data = _crafted_archives()[case]
+    data, expected = _crafted_archives()[case]
     try:
         canon, walked = _canonicalize(data, 1000)
     except (InvalidArchive, ZipTooManyEntries):
-        return  # failing closed is always acceptable
+        assert expected == "rejects", f"{case} wrongly rejected"
+        return
+    assert expected == "reads", f"{case} wrongly accepted"
+    # extra invariant: zipfile parses exactly what we counted
     assert len(zipfile.ZipFile(io.BytesIO(canon)).infolist()) == walked
+
+
+def _cdrec_with_comment(name, comment):
+    nb = name.encode()
+    return struct.pack("<4sHHHHHHIIIHHHHHII", bytes([0x50, 0x4B, 1, 2]), 20, 20, 0, 0, 0, 0, 0, 0, 0,
+                       len(nb), 0, len(comment), 0, 0, 0, 0) + nb + comment
+
+
+def zip64_tail_fake_locator(n_hidden=100):
+    """Real zip64 archive whose single last record's comment ends with a fake zip64
+    record + locator. Without the ambiguous-locator guard our canonical EOCD would sit
+    right after that fake pair and a zipfile that honors it parses the hidden records."""
+    sig_eocd, sig64, sigloc = (bytes([0x50, 0x4B, 5, 6]), bytes([0x50, 0x4B, 6, 6]), bytes([0x50, 0x4B, 6, 7]))
+    hidden = b"".join(cdrec(f"h{i}.py") for i in range(n_hidden))
+    lastlen = 46 + len("r.py") + 76
+    fake_size = len(hidden) + lastlen - 76
+    reloff = len(hidden) + 50
+    fake_z64 = struct.pack("<4sQHHIIQQQQ", sig64, 44, 45, 45, 0, 0, n_hidden + 1, n_hidden + 1,
+                           fake_size, reloff - fake_size)
+    fake_loc = struct.pack("<4sIQI", sigloc, 0, reloff, 1)
+    last = _cdrec_with_comment("r.py", fake_z64 + fake_loc)
+    assert len(last) == lastlen
+    real_z64 = struct.pack("<4sQHHIIQQQQ", sig64, 44, 45, 45, 0, 0, 1, 1, len(last), len(hidden))
+    real_loc = struct.pack("<4sIQI", sigloc, 0, len(hidden) + len(last), 1)
+    end = struct.pack("<4sHHHHIIH", sig_eocd, 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+    return hidden + last + real_z64 + real_loc + end
+
+
+def test_zip64_ambiguous_locator_in_directory_tail_rejected_without_parsing(monkeypatch):
+    data = zip64_tail_fake_locator()
+    _no_parse(monkeypatch)
+    with pytest.raises(InvalidArchive, match="ambiguous zip64 locator"):
+        read_zip(data, BIG, 50)
