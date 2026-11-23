@@ -17,6 +17,12 @@ class Settings(BaseSettings):
     poll_interval_seconds: int = 120
     max_pr_files: int = 500
     max_patch_bytes: int = 200_000
+    # Code index and blast radius (Plan 2B).
+    max_index_files: int = 20_000
+    max_index_file_bytes: int = 1_000_000
+    max_base_files: int = 100
+    risk_high_callers: int = 10
+    risk_medium_callers: int = 3
     # Accepted Host header values (DNS-rebinding defense). Env ALLOWED_HOSTS is a JSON list.
     allowed_hosts: list[str] = ["127.0.0.1", "localhost"]
     # Serve /docs, /redoc and /openapi.json only when true.
