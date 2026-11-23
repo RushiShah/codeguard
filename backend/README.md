@@ -35,7 +35,8 @@ See `.env.example` for every key with comments. The ones you must set:
   `python -c "from app.auth import hash_password;print(hash_password('your-password'))"`
 - `GITHUB_TOKEN`: only needed for GitHub imports.
 
-Others: `DATABASE_URL`, `SNAPSHOT_DIR`, `MAX_ZIP_BYTES`, `MAX_ZIP_ENTRIES`, `ENABLE_DOCS`
+Others: `DATABASE_URL`, `SNAPSHOT_DIR`, `MAX_ZIP_BYTES`, `MAX_ZIP_ENTRIES`, `POLL_INTERVAL_SECONDS` (default 120), `MAX_PR_FILES` (default 500),
+`MAX_PATCH_BYTES` (default 200000), `ENABLE_DOCS`
 (default false: no `/docs`, `/redoc`, `/openapi.json`) and `ALLOWED_HOSTS` (a JSON list, default
 `["127.0.0.1", "localhost"]`; requests with any other `Host` header get 400).
 
@@ -58,7 +59,8 @@ python -W error -m pytest -q
 ```
 
 Needs the Postgres container. The suite creates `codeguard_test` itself and rebuilds its
-schema on every run.
+schema on every run. As a safety guard, the suite refuses to run if the test database name
+(from `TEST_DATABASE_URL`) does not end in `_test`.
 
 ## Endpoints
 

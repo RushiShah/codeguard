@@ -18,6 +18,15 @@ from app.db import Base, get_session  # noqa: E402
 from app.main import app  # noqa: E402
 
 
+def _assert_test_database(url: str) -> None:
+    """Refuse to run the destructive schema reset against a non-test database."""
+    name = sa.engine.make_url(url).database or ""
+    if not name.endswith("_test"):
+        raise RuntimeError(
+            f"Refusing to reset database {name!r}: the test database name must end with '_test'."
+        )
+
+
 def _ensure_database(url: str) -> None:
     u = sa.engine.make_url(url)
     admin = sa.create_engine(u.set(database="postgres"), isolation_level="AUTOCOMMIT")
@@ -33,6 +42,7 @@ def _ensure_database(url: str) -> None:
 @pytest.fixture(scope="session")
 def engine():
     get_settings.cache_clear()
+    _assert_test_database(TEST_DATABASE_URL)
     _ensure_database(TEST_DATABASE_URL)
     eng = sa.create_engine(TEST_DATABASE_URL)
     # Never trust a persistent test DB's schema: rebuild it from the models each session.
