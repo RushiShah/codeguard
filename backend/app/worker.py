@@ -187,7 +187,26 @@ def _delete_snapshot(store: SnapshotStore, snapshot_id: uuid.UUID | None) -> Non
         log.warning("cleanup failed for snapshot %s", snapshot_id)
 
 
-def _record_failure(session_factory, claim: _Claim, exc: Exception) -> str:
+POLL_AUTH_BACKOFF_S = 3600
+
+
+def _back_off_poll(session: Session, claim: _Claim, exc: Exception, now: datetime) -> None:
+    """After a final poll failure, push the project's next poll out so the scheduler does
+    not re-enqueue it every loop: one poll interval normally, an hour for auth/token errors."""
+    pid = _uuid(claim.payload.get("project_id"))
+    project = session.get(Project, pid, with_for_update=True) if pid else None
+    if project is None:
+        return
+    interval = get_settings().poll_interval_seconds
+    if isinstance(exc, (GitHubAuthError, _TokenNotConfigured)):
+        project.last_polled_at = now + timedelta(seconds=POLL_AUTH_BACKOFF_S - interval)
+    else:
+        project.last_polled_at = now
+
+
+def _record_failure(
+    session_factory, claim: _Claim, exc: Exception, now: datetime | None = None
+) -> str:
     job_error, revision_error, final = _classify(exc)
     with session_factory() as session:
         try:
@@ -212,6 +231,8 @@ def _record_failure(session_factory, claim: _Claim, exc: Exception) -> str:
                     revision.status = "failed"
                     revision.error = revision_error
                     revision.snapshot_id = None
+            if job.status == "failed" and claim.kind == "poll_project":
+                _back_off_poll(session, claim, exc, now or _utcnow())
             session.commit()
             return f"{job.status} ({job_error})"
         except BaseException:
@@ -240,7 +261,7 @@ def run_one(
     try:
         outcome = _run_handler(session_factory, store, make_api, fetcher, claim, settings)
     except Exception as exc:
-        outcome = _record_failure(session_factory, claim, exc)
+        outcome = _record_failure(session_factory, claim, exc, now)
     log.info("job kind=%s id=%s outcome=%s", claim.kind, claim.id, outcome)
     return True
 

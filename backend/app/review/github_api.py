@@ -40,7 +40,7 @@ _PER_PAGE = 100
 _MAX_PULL_PAGES = 50
 _GITHUB_FILE_CAP = 3000
 _LINK_ITEM_RE = re.compile(r"<([^>]*)>([^<]*)")
-_ETAG_RE = re.compile(r"[\x20-\x7E]{1,256}")
+_ETAG_RE = re.compile(r"[\x20-\x7E]{1,255}")
 _BAD_SHAPE = "unexpected response shape from GitHub"
 
 

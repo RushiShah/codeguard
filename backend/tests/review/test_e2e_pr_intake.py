@@ -87,6 +87,18 @@ class FakeGitHub:
                 },
             }
             return R(200, [pull], {"etag": self.etag})
+        if path == f"/repos/{REPO}/pulls/5":
+            self.calls.append(("pull", 200))
+            return R(200, {
+                "number": 5, "title": "Fix things", "user": {"login": "forker"},
+                "state": "open", "draft": False, "merged_at": None,
+                "html_url": f"https://github.com/{REPO}/pull/5",
+                "base": {"ref": "main", "sha": BASE},
+                "head": {
+                    "ref": "feature", "sha": self.sha,
+                    "repo": {"full_name": "forker/repo-fork"},
+                },
+            })
         if path == f"/repos/{REPO}/pulls/5/files":
             return R(200, CHANGED)
         return R(404, {"message": "Not Found"})
@@ -203,7 +215,7 @@ def test_e2e_fork_pr_flow(env, caplog):
         # Second identical poll: 304, nothing new.
         assert client.post(f"/projects/{pid}/poll").json() == {"queued": True}
         drain()
-        assert fake.calls == [("pulls", 200), ("pulls", 304)]
+        assert [c for c in fake.calls if c[0] == "pulls"] == [("pulls", 200), ("pulls", 304)]
         assert len(get(f"/pulls/{pull['id']}")["revisions"]) == 1
         with sf() as s:
             kinds = sorted(s.scalars(sa.select(Job.kind)))

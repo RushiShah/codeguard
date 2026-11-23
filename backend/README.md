@@ -143,8 +143,21 @@ gives no patch); and a head-commit snapshot per revision.
   tried with a real token; the fallback `refs/pull/<n>/head` is not implemented.
 - No analysis, AI review or comment posting yet (Plans 2B-2D and 3).
 - On Windows the worker only shuts down gracefully on Ctrl+C. `start.ps1` stops it with
-  `Stop-Process`, which kills it; that is acceptable because interrupted jobs are recovered
-  through the stale-lock path.
+  `taskkill /PID <id> /T /F` (the whole process tree), which kills it; that is acceptable
+  because interrupted jobs are recovered through the stale-lock path. Closing the console
+  window instead of pressing Ctrl+C leaves the hidden worker running: stop it manually. The
+  next `start.ps1` would start a second worker, which is safe because of job dedupe, but both
+  write to `worker.log`.
+- A failed revision (token missing `contents: read`, rate-limit retries exhausted, or
+  `superseded: head moved`) is not retried automatically: the poller only creates revisions
+  for new head SHAs, so the pull request has no usable revision until the next push. A manual
+  retry endpoint is planned.
+- Storage: every non-draft pull request head commit stores a full snapshot copy (up to
+  `MAX_ZIP_BYTES` = 200 MB each) plus its patches in Postgres, with no retention yet. Enabling
+  review on a repository with many open pull requests immediately stores one snapshot per pull
+  request. PR snapshots (`source_ref` starting with `pr:`) appear in
+  `GET /projects/{id}/snapshots`.
+- A hard kill in the middle of an ingest can leave an orphaned snapshot directory in the store.
 
 ## Known limits
 

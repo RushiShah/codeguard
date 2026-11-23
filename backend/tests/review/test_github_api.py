@@ -367,6 +367,15 @@ def test_invalid_response_etag_dropped():
         a.list_open_pulls("o/r", etag=page.etag)
 
 
+def test_response_etag_length_limit_matches_column():
+    for n, kept in ((255, True), (256, False)):
+        tag = ("W/" + "a" * (n - 2)).encode()
+        a = api(lambda r, tag=tag: R(200, content=b"[]", headers={"etag": tag}))
+        page = a.list_open_pulls("o/r")
+        assert (page.etag == tag.decode()) is kept
+        assert (page.etag is None) is (not kept)
+
+
 def test_github_file_cap_marks_truncated():
     def h(r):
         page = int(r.url.params.get("page", "1"))

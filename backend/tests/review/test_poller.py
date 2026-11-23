@@ -289,3 +289,21 @@ def test_rate_limit_on_get_pull_leaves_session_untouched(session):
         1: "a" * 40, 2: "e" * 40,
     }
     assert count(session, PullRequestRevision) == 2
+
+
+def test_untrusted_strings_are_cleaned_before_storage(session):
+    p = make_project(session)
+    title = "a" + chr(0) + "b" + chr(0xD800) + "c"
+    poll_project(session, p, FakeApi([pull(1, title=title, author="x" + chr(0), head_ref=chr(0xDC00))]), now=NOW)
+    session.flush()
+    pr = session.scalars(sa.select(PullRequest)).one()
+    assert pr.title == "ab" + chr(0xFFFD) + "c"
+    assert pr.author == "x" and pr.head_ref == chr(0xFFFD)
+    session.expire_all()
+    assert session.scalars(sa.select(PullRequest)).one().title == "ab" + chr(0xFFFD) + "c"
+
+
+def test_nul_is_stripped_before_truncation(session):
+    p = make_project(session)
+    poll_project(session, p, FakeApi([pull(1, title=chr(0) * 600 + "x" * 600)]), now=NOW)
+    assert session.scalars(sa.select(PullRequest)).one().title == "x" * 512

@@ -4,6 +4,7 @@
 reads happen before any row is touched, so an exception (e.g. GitHubRateLimited) leaves
 the session and the project's etag / last_polled_at exactly as they were.
 """
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -28,8 +29,16 @@ class PollResult:
     not_modified: bool
 
 
+_SURROGATES = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
+
+
+def _clean(value: str) -> str:
+    """Make untrusted text storable: drop NUL, replace lone surrogates (before truncation)."""
+    return _SURROGATES.sub(chr(0xFFFD), value.replace(chr(0), ""))
+
+
 def _values(s: PullSummary) -> dict:
-    vals = {name: getattr(s, name)[:limit] for name, limit in _FIELDS}
+    vals = {name: _clean(getattr(s, name))[:limit] for name, limit in _FIELDS}
     vals["draft"] = s.draft
     vals["latest_head_sha"] = s.head_sha[:40]
     return vals

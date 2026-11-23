@@ -58,7 +58,13 @@ _CATEGORIES: list[tuple[type[IngestError], str]] = [
 ]
 
 
+class _Superseded(IngestError):
+    """The PR head moved after this revision was queued."""
+
+
 def _category(exc: IngestError) -> str:
+    if isinstance(exc, _Superseded):
+        return "superseded: head moved"
     for cls, message in _CATEGORIES:
         if isinstance(exc, cls):
             return message
@@ -99,6 +105,11 @@ def ingest_revision(
         changed, list_truncated = api.list_pull_files(repo, pr.number, settings.max_pr_files)
         truncated = bool(list_truncated) or len(changed) > settings.max_pr_files
         changed = changed[: settings.max_pr_files]
+
+        # list_pull_files reflects the PR's current head; the snapshot is pinned to this
+        # revision. If the head moved, the two would not match, so give up on this revision.
+        if api.get_pull(repo, pr.number).head_sha != revision.head_sha:
+            raise _Superseded()
 
         result = fetcher(repo, revision.head_sha, token)
         snapshot = build_snapshot(

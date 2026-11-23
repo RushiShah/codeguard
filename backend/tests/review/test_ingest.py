@@ -20,7 +20,7 @@ from app.models import (
     PullRequestRevision,
     Snapshot,
 )
-from app.review.github_api import ChangedFile
+from app.review.github_api import ChangedFile, PullSummary
 from app.review.ingest import ingest_revision
 
 HEAD = "a" * 40
@@ -29,10 +29,22 @@ PATCH = "@@ -1,2 +1,3 @@\n a\n+b\n+c\n d\n"
 
 
 class FakeApi:
-    def __init__(self, files=(), truncated=False):
+    def __init__(self, files=(), truncated=False, head=HEAD, pull_error=None):
         self.files = list(files)
         self.truncated = truncated
+        self.head = head
+        self.pull_error = pull_error
         self.calls = []
+        self.pull_calls = []
+
+    def get_pull(self, repo, number):
+        self.pull_calls.append((repo, number))
+        if self.pull_error:
+            raise self.pull_error
+        return PullSummary(
+            number, "t", "a", "open", False, "main", "f", "fork/repo",
+            f"https://github.com/{repo}/pull/{number}", self.head, "b" * 40,
+        )
 
     def list_pull_files(self, repo, number, max_files):
         self.calls.append((repo, number, max_files))
@@ -275,12 +287,49 @@ def test_rerun_on_failed_revision_succeeds(session, store, rev):
     assert len(files_of(session, rev)) == 1
 
 
-def test_superseded_head_still_completes(session, store, rev):
+def test_same_head_completes_even_if_latest_head_moved_on(session, store, rev):
     pr = session.get(PullRequest, rev.pull_request_id)
     pr.latest_head_sha = "c" * 40
     session.flush()
-    run(session, store, rev, FakeApi([cf("a.txt")]), Fetcher([RawFile("a.txt", b"a\nb\nc\nd\n")]))
+    api = FakeApi([cf("a.txt")])
+    run(session, store, rev, api, Fetcher([RawFile("a.txt", b"a\nb\nc\nd\n")]))
     assert rev.status == "ready" and rev.snapshot_id is not None
+    assert api.pull_calls == [("base/repo", 7)]
+
+
+def test_head_moved_marks_failed_without_fetching(session, store, rev):
+    api = FakeApi([cf("a.txt")], head="c" * 40)
+    fetcher = Fetcher([RawFile("a.txt", b"a\nb\nc\nd\n")])
+    run(session, store, rev, api, fetcher)
+    assert rev.status == "failed" and rev.error == "superseded: head moved"
+    assert rev.snapshot_id is None
+    assert fetcher.calls == []
+    assert count(session, PullRequestFile) == 0 and count(session, Snapshot) == 0
+    assert store_empty(store)
+
+
+@pytest.mark.parametrize("exc", [GitHubRateLimited("x"), GitHubUnavailable("x")])
+def test_get_pull_transient_errors_propagate_and_leave_pending(session, store, rev, exc):
+    fetcher = Fetcher([RawFile("a.txt", b"a\n")])
+    with pytest.raises(type(exc)):
+        run(session, store, rev, FakeApi([cf("a.txt")], pull_error=exc), fetcher)
+    session.refresh(rev)
+    assert rev.status == "pending" and rev.error is None and fetcher.calls == []
+    assert count(session, PullRequestFile) == 0 and store_empty(store)
+
+
+@pytest.mark.parametrize(
+    "exc,msg",
+    [
+        (GitHubNotFound("x"), "github: not found"),
+        (GitHubAuthError("x"), "github: authentication failed"),
+    ],
+)
+def test_get_pull_permanent_errors_mark_failed(session, store, rev, exc, msg):
+    fetcher = Fetcher([RawFile("a.txt", b"a\n")])
+    run(session, store, rev, FakeApi([cf("a.txt")], pull_error=exc), fetcher)
+    assert rev.status == "failed" and rev.error == msg
+    assert fetcher.calls == [] and count(session, PullRequestFile) == 0 and store_empty(store)
 
 
 def test_overlong_path_skipped_and_flagged(session, store, rev):

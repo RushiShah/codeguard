@@ -53,7 +53,9 @@ class FakeApi:
         return PullsPage(False, list(self.pulls), "etag1")
 
     def get_pull(self, repo, number):
-        raise AssertionError("unexpected")
+        if self.error:
+            raise self.error
+        return summary(number, HEAD)
 
     def list_pull_files(self, repo, number, max_files):
         if self.error:
@@ -506,3 +508,72 @@ def test_preflight_ok_never_logs_token(caplog):
     with caplog.at_level(logging.DEBUG, logger="app.worker"):
         assert _preflight(Settings(github_token=TOKEN)) == 0
     assert TOKEN not in caplog.text
+
+
+# ---- poll back-off after failure ----
+
+def set_max_attempts(sf, n):
+    with sf() as s:
+        s.scalars(sa.select(Job)).one().max_attempts = n
+        s.commit()
+
+
+def polled_at(sf, pid):
+    with sf() as s:
+        return s.get(Project, pid).last_polled_at
+
+
+def due_count(sf, when):
+    with sf() as s:
+        n = schedule_polls(s, now=when)
+        s.rollback()
+        return n
+
+
+def test_auth_failure_on_poll_backs_off_for_an_hour(sf, store):
+    pid = queue_poll(sf)
+    run(sf, store, FakeApi(error=GitHubAuthError("bad")))
+    assert only_job(sf).status == "failed"
+    assert polled_at(sf, pid) == NOW + timedelta(seconds=3600 - 120)
+    assert due_count(sf, NOW + timedelta(seconds=10)) == 0
+    assert due_count(sf, NOW + timedelta(seconds=3599)) == 0
+    assert due_count(sf, NOW + timedelta(seconds=3601)) == 1
+
+
+def test_token_not_configured_on_poll_backs_off_for_an_hour(sf, store):
+    pid = queue_poll(sf)
+    run(sf, store, settings=Settings(github_token=None))
+    assert only_job(sf).status == "failed"
+    assert polled_at(sf, pid) == NOW + timedelta(seconds=3600 - 120)
+    assert due_count(sf, NOW + timedelta(seconds=3599)) == 0
+
+
+def test_exhausted_poll_failure_waits_one_interval(sf, store):
+    pid = queue_poll(sf)
+    set_max_attempts(sf, 1)
+    run(sf, store, FakeApi(error=GitHubUnavailable("x")))
+    assert only_job(sf).status == "failed"
+    assert polled_at(sf, pid) == NOW
+    assert due_count(sf, NOW + timedelta(seconds=60)) == 0
+    assert due_count(sf, NOW + timedelta(seconds=121)) == 1
+
+
+def test_requeued_poll_failure_leaves_last_polled_at(sf, store):
+    pid = queue_poll(sf)
+    run(sf, store, FakeApi(error=GitHubUnavailable("x")))
+    assert only_job(sf).status == "queued"
+    assert polled_at(sf, pid) is None
+
+
+def test_failed_ingest_does_not_touch_project_last_polled_at(sf, store):
+    queue_ingest(sf, max_attempts=1)
+    run(sf, store, FakeApi(error=GitHubAuthError("x")))
+    with sf() as s:
+        assert s.scalars(sa.select(Project)).one().last_polled_at is None
+
+
+def test_stolen_lease_leaves_last_polled_at(sf, store):
+    pid = queue_poll(sf)
+    run(sf, store, FakeApi(error=GitHubAuthError("x"), on_call=steal_lease(sf)))
+    assert only_job(sf).status == "running"
+    assert polled_at(sf, pid) is None
