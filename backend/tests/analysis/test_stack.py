@@ -333,3 +333,99 @@ def test_determinism_independent_of_order():
 def test_backslash_is_not_a_separator():
     # the builder emits POSIX paths only; a backslash is just a filename character
     assert run({"a" + BS + "wp-content" + BS + "x.txt": b""})["frameworks"] == []
+
+
+# ---- fix round 1 ----
+import time  # noqa: E402
+
+
+def test_laravel_artisan_must_be_same_dir_as_composer():
+    r = run({"a/artisan": b"", "b/composer.json": {"require": {"laravel/framework": "*"}}})
+    assert r == {"ecosystems": ["php"], "frameworks": []}
+
+
+def test_laravel_same_subdir():
+    r = run({"api/artisan": b"", "api/composer.json": {"require": {"laravel/framework": "*"}}})
+    assert r == {"ecosystems": ["php"], "frameworks": ["laravel"]}
+
+
+def test_optional_dependencies_in_package_json():
+    r = run({"package.json": {"optionalDependencies": {"react": "1"}}})
+    assert r["frameworks"] == ["react"]
+
+
+def test_pyproject_keywords_not_frameworks():
+    body = 'keywords = ["flask", "django"]\n[project]\nname = "x"\nkeywords = ["flask", "django"]\n'
+    assert run({"pyproject.toml": body}) == {"ecosystems": ["python"], "frameworks": []}
+
+
+def test_pyproject_scripts_not_frameworks():
+    body = '[project.scripts]\nflask = "x:main"\n'
+    assert run({"pyproject.toml": body})["frameworks"] == []
+
+
+def test_pyproject_description_and_classifier_not_frameworks():
+    body = ('[project]\ndescription = "a fastapi plugin"\n'
+            'classifiers = ["Framework :: Django", "Framework :: Flask"]\n')
+    assert run({"pyproject.toml": body})["frameworks"] == []
+
+
+def test_pyproject_project_named_flask_thing():
+    assert run({"pyproject.toml": '[project]\nname = "flask-thing"\n'})["frameworks"] == []
+
+
+def test_requirements_inline_comment_and_continuation():
+    assert run({"requirements.txt": "django # old\n"})["frameworks"] == ["django"]
+    assert run({"requirements.txt": "flask" + BS + chr(10)})["frameworks"] == ["flask"]
+    assert run({"requirements.txt": "fastapi==0.1  # pinned\n"})["frameworks"] == ["fastapi"]
+    assert run({"requirements.txt": "-e git+https://x/django.git#egg=y\n"})["frameworks"] == []
+    assert run({"requirements.txt": "https://x/flask.whl\n"})["frameworks"] == []
+
+
+def test_poetry_dependencies():
+    body = '[tool.poetry.dependencies]\npython = "^3.11"\ndjango = "^4.2"\n'
+    assert run({"pyproject.toml": body})["frameworks"] == ["django"]
+    body = '[tool.poetry.dev-dependencies]\nFlask = "*"\n'
+    assert run({"pyproject.toml": body})["frameworks"] == ["flask"]
+
+
+def test_poetry_subtable_form():
+    body = '[tool.poetry.dependencies.django]\nversion = "^4"\n'
+    assert run({"pyproject.toml": body})["frameworks"] == ["django"]
+
+
+def test_poetry_group_dependencies():
+    body = '[tool.poetry.group.dev.dependencies]\nfastapi = "*"\n'
+    assert run({"pyproject.toml": body})["frameworks"] == ["fastapi"]
+
+
+def test_pep621_dependencies_and_optional():
+    body = '[project]\ndependencies = ["fastapi[all]>=0.100"]\n'
+    assert run({"pyproject.toml": body})["frameworks"] == ["fastapi"]
+    body = '[project.optional-dependencies]\nweb = ["Flask>=2"]\n'
+    assert run({"pyproject.toml": body})["frameworks"] == ["flask"]
+
+
+def test_dependency_groups_skip_include_group():
+    body = '[dependency-groups]\ndev = ["django>=4", {include-group = "flask"}]\n'
+    assert run({"pyproject.toml": body})["frameworks"] == ["django"]
+
+
+def test_pipfile_packages_and_dev():
+    assert run({"Pipfile": '[packages]\nflask = "*"\n'})["frameworks"] == ["flask"]
+    assert run({"Pipfile": '[dev-packages]\ndjango = "*"\n'})["frameworks"] == ["django"]
+
+
+def test_malformed_toml_skipped():
+    r = run({"pyproject.toml": "[project\ndependencies = [", "Pipfile": "= = ="})
+    assert r == {"ecosystems": ["python"], "frameworks": []}
+
+
+@pytest.mark.parametrize("unit", ["a", '"', "[", "a=", " ", "a #"])
+@pytest.mark.parametrize("name", ["requirements.txt", "pyproject.toml", "Pipfile",
+                                  "package.json", "composer.json", "pubspec.yaml"])
+def test_adversarial_input_is_fast(unit, name):
+    body = (unit * (MAX_MANIFEST_BYTES // len(unit)))[:MAX_MANIFEST_BYTES]
+    start = time.perf_counter()
+    detect_stack([name], lambda p: body.encode())
+    assert time.perf_counter() - start < 2
