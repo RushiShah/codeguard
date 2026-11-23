@@ -1,0 +1,42 @@
+[
+ {
+  "Description": "Detected a Generic API Key, potentially exposing access to various services and sensitive operations.",
+  "StartLine": 3,
+  "EndLine": 3,
+  "StartColumn": 2,
+  "EndColumn": 67,
+  "Match": "aws_secret_access_key = \"REDACTED\"",
+  "Secret": "REDACTED",
+  "File": "/src/app/settings.py",
+  "SymlinkFile": "",
+  "Commit": "",
+  "Entropy": 5.171928,
+  "Author": "",
+  "Email": "",
+  "Date": "",
+  "Message": "",
+  "Tags": [],
+  "RuleID": "generic-api-key",
+  "Fingerprint": "/src/app/settings.py:generic-api-key:3"
+ },
+ {
+  "Description": "Identified a pattern that may indicate AWS credentials, risking unauthorized cloud resource access and data breaches on AWS platforms.",
+  "StartLine": 2,
+  "EndLine": 2,
+  "StartColumn": 23,
+  "EndColumn": 43,
+  "Match": "REDACTED\"",
+  "Secret": "REDACTED",
+  "File": "/src/app/settings.py",
+  "SymlinkFile": "",
+  "Commit": "",
+  "Entropy": 4.221928,
+  "Author": "",
+  "Email": "",
+  "Date": "",
+  "Message": "",
+  "Tags": [],
+  "RuleID": "aws-access-token",
+  "Fingerprint": "/src/app/settings.py:aws-access-token:2"
+ }
+]
