@@ -111,6 +111,15 @@ def test_body_hash():
 
 def test_deeply_nested_parens_no_recursion_error():
     n = 3000
-    src = ("def f():" + NL.decode() + "    x = " + "(" * n + "1" + ")" * n + NL.decode()).encode()
-    fi = idx(src)
+    src = ("def f():" + NL.decode() + "    x = " + "(" * n + "g()" + ")" * n + NL.decode()).encode()
+    root, _ = parse("m.py", src)
+    depth, node = 0, root
+    while node.child_count:  # iterative depth probe along the last child
+        node = node.children[-1] if node.type != "parenthesized_expression" else node.children[1]
+        depth += 1
+        if node.type == "call":
+            break
+    assert depth > n  # tree really is deep, not error-recovered shallow
+    fi = extract("m.py", root, src)
     assert [s.name for s in fi.symbols] == ["f"]
+    assert [(r.name, r.caller) for r in fi.references if r.kind == "call"] == [("g", "f")]
