@@ -236,7 +236,7 @@ def test_e2e_fork_pr_flow(env, caplog):
             logging.getLogger(n).setLevel(lvl)
 
 
-def test_fork_pr_only_talks_to_api_github(env):
+def test_fork_pr_api_calls_only_hit_api_github(env):
     client, fake, drain, fetched, sf = env
     pid = _new_project(client)
     assert client.post(f"/projects/{pid}/poll").status_code == 202

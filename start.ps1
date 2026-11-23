@@ -53,7 +53,8 @@ if ($hasToken) {
     $wargs = @{
         FilePath = (Resolve-Path $py).Path; ArgumentList = @("-m", "app.worker")
         WorkingDirectory = (Get-Location).Path; WindowStyle = "Hidden"; PassThru = $true
-        RedirectStandardOutput = "worker.out.log"; RedirectStandardError = "worker.log"
+        RedirectStandardOutput = (Join-Path (Get-Location).Path "worker.out.log")
+        RedirectStandardError = (Join-Path (Get-Location).Path "worker.log")
     }
     $worker = Start-Process @wargs
 } else {
@@ -64,5 +65,9 @@ Write-Host "AI CodeGuard is starting on http://127.0.0.1:8000  (Ctrl+C to stop)"
 try {
     & $py -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 } finally {
-    if ($worker -and -not $worker.HasExited) { Stop-Process -Id $worker.Id -Force -ErrorAction SilentlyContinue }
+    if ($worker) {
+        # Kill the whole tree: the venv python.exe may be a launcher stub with a child interpreter.
+        try { & taskkill /PID $worker.Id /T /F *> $null } catch { }
+        $global:LASTEXITCODE = 0
+    }
 }
