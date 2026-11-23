@@ -4,5 +4,5 @@ __pycache__/
 *.pyc
 .env
 .pytest_cache/
-backend/snapshots/
+snapshots/
 *.egg-info/
