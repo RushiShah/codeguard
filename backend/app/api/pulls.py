@@ -131,8 +131,6 @@ class ReviewOut(BaseModel):
     """The stored review. ``ai_summary`` and ``ai_change_request`` are AI-generated,
     untrusted text (escape when displaying); the recommendation never comes from them."""
 
-    model_config = ConfigDict(from_attributes=True)
-
     revision_id: uuid.UUID
     recommendation: str
     recommendation_reasons: list

@@ -288,6 +288,13 @@ def _collect(
     return ordered[: max(cap, 0)], len(ordered), unreadable
 
 
+def expected_tool_names(settings: Settings) -> set[str]:
+    """The tools whose ``tool_runs`` row a complete scan has: the enabled names that are
+    built-in adapters. Unknown names are ignored by ``run_tools`` (see _select_adapters),
+    so no row ever appears for them."""
+    return {name for name in settings.tools_enabled or [] if name in BUILTIN_ADAPTERS}
+
+
 def _select_adapters(settings: Settings) -> list[ToolAdapter]:
     adapters: list[ToolAdapter] = []
     for name in settings.tools_enabled:

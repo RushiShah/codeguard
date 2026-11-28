@@ -33,20 +33,13 @@ from app.ingestion.github_source import (
     fetch_repo,
 )
 from app.ingestion.store import LocalSnapshotStore, SnapshotStore
-from app.models import (
-    Job,
-    Project,
-    PullRequest,
-    PullRequestRevision,
-    RevisionAnalysis,
-    ToolRun,
-)
+from app.models import Job, Project, PullRequest, PullRequestRevision
 from app.review.analyze import analyze_revision
 from app.review.github_api import GitHubApi
 from app.review.ingest import ingest_revision
 from app.review.jobs import claim_next, complete, enqueue, fail
 from app.review.poller import poll_project
-from app.review.reviewer import review_revision
+from app.review.reviewer import missing_review_inputs, review_revision
 from app.review.tools.runner import run_tools
 
 log = logging.getLogger(__name__)
@@ -255,20 +248,11 @@ def _started_at(value: object, now: datetime) -> datetime | None:
     return started if started <= now else None
 
 
-def _review_inputs_missing(session, revision, settings) -> bool:
-    """True while the analysis row or a tool run of an enabled tool (by name) is missing."""
-    has_analysis = session.scalar(
-        select(RevisionAnalysis.id).where(RevisionAnalysis.revision_id == revision.id).limit(1)
-    ) is not None
-    if not has_analysis:
-        return True
-    enabled = set(settings.tools_enabled or [])
-    if not enabled:
-        return False
-    present = set(session.scalars(
-        select(ToolRun.tool).where(ToolRun.revision_id == revision.id).distinct()
-    ))
-    return not enabled <= present
+def _wait_count(value: object) -> int | None:
+    """The payload's re-check count; None (do not wait) unless a non-negative int."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
 
 
 def _handle_review(session, claim, store, make_api, fetcher, token, settings):
@@ -286,14 +270,16 @@ def _handle_review(session, claim, store, make_api, fetcher, token, settings):
     if project is None or not project.review_enabled:
         return None  # review turned off since the job was queued; send nothing
     now = _utcnow()
+    # A bad started_at or n is treated as an expired wait: review now. (Resetting n could
+    # re-use this job's own dedupe key.)
     started = _started_at(claim.payload.get("started_at"), now)
+    n = _wait_count(claim.payload.get("n"))
     if (
         started is not None
+        and n is not None
         and now < started + timedelta(seconds=settings.review_wait_seconds)
-        and _review_inputs_missing(session, revision, settings)
+        and missing_review_inputs(session, revision, settings)
     ):
-        n = claim.payload.get("n")
-        n = n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else 0
         # Same transaction as this job's completion. A dedupe hit (None) is fine.
         enqueue(
             session, "review_revision", f"review:{rid}:{n + 1}",

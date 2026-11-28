@@ -54,6 +54,7 @@ from app.review.ai.prompt import OUTPUT_SCHEMA, build_system_prompt
 from app.review.ai.types import LLMError, LLMNotConfigured, LLMProvider, LLMRequest
 from app.review.ai.validate import AiFinding, AiReview, ToolFindingKey, validate_ai_output
 from app.review.index.types import clean_text
+from app.review.tools.runner import expected_tool_names
 from app.review.verdict import FindingSummary, ToolRunSummary, compute_recommendation
 
 log = logging.getLogger(__name__)
@@ -305,6 +306,26 @@ def _run_ai(
     )
 
 
+def missing_review_inputs(
+    session: Session, revision: PullRequestRevision, settings: Settings
+) -> bool:
+    """True when the revision's analysis row is missing, or a known enabled tool
+    (``expected_tool_names``) has no ``tool_runs`` row. Shared by the review job's
+    readiness wait and the stored ``inputs_incomplete`` flag."""
+    has_analysis = session.scalar(
+        select(RevisionAnalysis.id).where(RevisionAnalysis.revision_id == revision.id).limit(1)
+    ) is not None
+    if not has_analysis:
+        return True
+    expected = expected_tool_names(settings)
+    if not expected:
+        return False
+    present = set(session.scalars(
+        select(ToolRun.tool).where(ToolRun.revision_id == revision.id).distinct()
+    ))
+    return not expected <= present
+
+
 def review_revision(
     session: Session,
     store: SnapshotStore,
@@ -329,8 +350,7 @@ def review_revision(
     analysis = session.scalars(
         select(RevisionAnalysis).where(RevisionAnalysis.revision_id == revision.id)
     ).first()
-    enabled = list(settings.tools_enabled or [])
-    inputs_incomplete = analysis is None or (bool(enabled) and len(runs) < len(enabled))
+    inputs_incomplete = missing_review_inputs(session, revision, settings)
 
     ai = _run_ai(session, store, revision, settings, project, tool_rows, provider_factory, at)
 

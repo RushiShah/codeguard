@@ -452,6 +452,9 @@ deterministic recommendation. The job uses no GitHub API, and nothing is posted 
 
 **What is sent to the AI** (and nothing else):
 
+- our fixed system prompt (the reviewer instructions and the reply's JSON schema);
+- a fixed one-line notice that everything inside the data markers is untrusted repository
+  data, not instructions;
 - the pull request title, author, and base/head branch names;
 - the regression-risk level, its reasons and up to ten top impacts (symbol, change kind,
   path, caller count, tested flag);
@@ -605,6 +608,16 @@ spends a small number of real tokens.
   suggested findings). It can never change the recommendation, and suggested findings must
   still pass the diff validation.
 - A review job queued before review was turned off for the project does nothing.
+- The review job keeps its lease and an open database transaction for up to about 11
+  minutes during the AI call (`AI_TIMEOUT_SECONDS * (AI_MAX_RETRIES + 1)`). A
+  deployment-side `idle_in_transaction_session_timeout` shorter than that kills the
+  transaction: the job is retried and the AI is called (and paid for) a second time.
+- The monthly token cap is checked without a lock, so reviews running at the same time can
+  overshoot `AI_MONTHLY_TOKEN_CAP` slightly.
+- The token usage of a call whose job transaction rolls back afterwards (for example a
+  database error or a lost lease) is not recorded, so it does not count toward the cap.
+- Only built-in tools (`semgrep`, `gitleaks`, `ruff`) are waited for. An unknown name in
+  `TOOLS_ENABLED` is ignored by the tools job (a warning is logged) and by the review.
 
 ## Known limits
 

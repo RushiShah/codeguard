@@ -766,6 +766,41 @@ def test_inputs_complete_when_tools_disabled(session, store):
     assert only_review(session, rev).inputs_incomplete is False
 
 
+def test_unknown_enabled_tool_is_not_required(session, store):
+    # run_tools ignores unknown names, so no tool run row can ever appear for "eslint".
+    rev = make_world(session, store)
+    go(session, store, rev, FakeProvider(response()),
+       tools_enabled=["semgrep", "gitleaks", "ruff", "eslint"])
+    assert only_review(session, rev).inputs_incomplete is False
+
+
+def test_known_tool_missing_with_extra_rows_is_incomplete(session, store):
+    # As many rows as enabled tools, but ruff (enabled, known) has none.
+    rev = make_world(session, store, tools=("semgrep", "gitleaks"))
+    go(session, store, rev, FakeProvider(response()), tools_enabled=["semgrep", "ruff"])
+    assert only_review(session, rev).inputs_incomplete is True
+
+
+@pytest.mark.parametrize(
+    ("analysis", "tools", "enabled", "missing"),
+    [
+        (True, ("semgrep", "gitleaks", "ruff"), ["semgrep", "gitleaks", "ruff"], False),
+        (False, ("semgrep", "gitleaks", "ruff"), ["semgrep", "gitleaks", "ruff"], True),
+        (True, ("semgrep",), ["semgrep", "ruff"], True),
+        (True, ("semgrep",), ["semgrep", "eslint"], False),
+        (True, (), [], False),
+        (True, (), ["eslint"], False),
+    ],
+)
+def test_reviewer_uses_the_shared_inputs_check(session, store, analysis, tools, enabled,
+                                               missing):
+    rev = make_world(session, store, analysis=analysis, tools=tools)
+    s = settings(tools_enabled=enabled)
+    assert reviewer_mod.missing_review_inputs(session, rev, s) is missing
+    go(session, store, rev, FakeProvider(response()), tools_enabled=enabled)
+    assert only_review(session, rev).inputs_incomplete is missing
+
+
 def test_empty_context_calls_no_provider(session, store):
     rev = make_world(session, store, files={}, tool_findings=[])
     fake = FakeProvider(response())

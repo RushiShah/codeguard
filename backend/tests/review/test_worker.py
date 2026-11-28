@@ -1300,17 +1300,53 @@ def test_review_naive_started_at_is_utc(sf, store, monkeypatch, clock):
     assert successor.payload == {"revision_id": str(rid), "started_at": naive, "n": 5}
 
 
-@pytest.mark.parametrize("n", [None, "3", -1, True, 2.5])
-def test_review_bad_n_restarts_the_count(sf, store, monkeypatch, clock, n):
-    rid = review_ready(sf, store)
-    replace_review_job(
-        sf, rid, {"revision_id": str(rid), "started_at": CLOCK.isoformat(), "n": n}
-    )
-    use_review(monkeypatch)
+@pytest.mark.parametrize("n", ["x", None, "3", -1, True, 2.5, "missing"])
+def test_review_bad_n_runs_now(sf, store, monkeypatch, clock, n):
+    # A bad n is treated as an expired wait: resetting it could re-use the job's own key.
+    rid = review_ready(sf, store)  # no inputs at all
+    with sf() as s:
+        s.execute(sa.update(Job).where(Job.kind == "review_revision").values(status="done"))
+        payload = {"revision_id": str(rid), "started_at": CLOCK.isoformat()}
+        if n != "missing":
+            payload["n"] = n
+        enqueue(s, "review_revision", f"review:{rid}:1", payload, run_after=past())
+        s.commit()
+    calls = use_review(monkeypatch)
     run_review(sf, store, clock, AFTER_START)
-    successor = review_jobs(sf)[-1]
-    assert successor.status == "queued" and successor.dedupe_key == f"review:{rid}:1"
-    assert successor.payload["n"] == 1
+    assert calls == [rid]
+    jobs = review_jobs(sf)
+    assert {j.status for j in jobs} == {"done"} and len(jobs) == 2  # no successor
+
+
+@pytest.mark.parametrize(
+    ("tools", "enabled", "waits", "incomplete"),
+    [
+        # an unknown name never gets a tool run: it is not waited for nor missing
+        (ALL_TOOLS, [*ALL_TOOLS, "eslint"], False, False),
+        (ALL_TOOLS, ["eslint"], False, False),
+        # a known, enabled tool without a run is waited for
+        (("semgrep",), ["semgrep", "ruff", "eslint"], True, True),
+        ((), [], False, False),
+    ],
+)
+def test_worker_wait_and_reviewer_agree_on_missing_inputs(
+    sf, store, monkeypatch, clock, tools, enabled, waits, incomplete
+):
+    rid = review_ready(sf, store)
+    add_inputs(sf, rid, tools=tools)
+    calls = use_review(monkeypatch, real=True)
+    cfg = Settings(github_token=TOKEN, ai_provider="", tools_enabled=enabled)
+    run_review(sf, store, clock, AFTER_START, settings=cfg)
+    assert (calls == []) is waits
+    if waits:  # once the wait is over the reviewer records the same gap
+        with sf() as s:
+            s.execute(sa.update(Job).where(Job.status == "queued").values(run_after=past()))
+            s.commit()
+        run_review(sf, store, clock, CLOCK + timedelta(seconds=900), settings=cfg)
+        assert calls == [rid]
+    with sf() as s:
+        [review] = s.scalars(sa.select(Review)).all()
+        assert review.inputs_incomplete is incomplete
 
 
 def test_review_successor_dedupe_hit_is_fine(sf, store, monkeypatch, clock):
