@@ -42,6 +42,20 @@ class LocalSnapshotStore:
     def _snapshot_dir(self, snapshot_id: UUID) -> Path:
         return self.root / str(UUID(str(snapshot_id)))
 
+    def path_for(self, snapshot_id: UUID) -> Path:
+        """Resolved directory of an existing snapshot (for read-only bind mounts).
+
+        Raises ValueError for a non-UUID id and FileNotFoundError when the directory is
+        missing, is not a directory, or is a symlink/junction (never followed).
+        """
+        base = self._snapshot_dir(snapshot_id)
+        if base.is_symlink() or base.is_junction() or not base.is_dir():
+            raise FileNotFoundError(f"snapshot not found: {snapshot_id}")
+        resolved = base.resolve()
+        if resolved.parent != self.root:
+            raise FileNotFoundError(f"snapshot not found: {snapshot_id}")
+        return resolved
+
     def _resolve(self, snapshot_id: UUID, rel_path: str) -> Path:
         if not isinstance(rel_path, str) or not rel_path:
             raise ValueError("empty path")

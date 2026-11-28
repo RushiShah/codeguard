@@ -52,6 +52,24 @@ def engine():
     eng.dispose()
 
 
+@pytest.fixture(autouse=True)
+def _no_real_tool_containers(monkeypatch):
+    """No test starts a real Docker container through the worker's run_tools job: the real
+    runner runs with a container stub that reports Docker as unavailable. Tests that need
+    other tool results monkeypatch ``app.worker.run_tools`` themselves."""
+    from app import worker
+    from app.review.tools.runner import run_tools
+    from app.review.tools.types import ContainerResult
+
+    def unavailable(spec, settings):
+        return ContainerResult("unavailable", None, b"", 0)
+
+    def guarded(session, store, revision, settings):
+        run_tools(session, store, revision, settings, run=unavailable)
+
+    monkeypatch.setattr(worker, "run_tools", guarded)
+
+
 @pytest.fixture
 def session(engine):
     conn = engine.connect()

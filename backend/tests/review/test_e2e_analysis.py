@@ -144,7 +144,10 @@ def test_e2e_removed_function_with_caller_is_high_risk(env, caplog):
 
         with sf() as s:
             jobs = {j.kind: j for j in s.scalars(sa.select(Job))}
-            assert set(jobs) == {"poll_project", "ingest_revision", "analyze_revision"}
+            # run_tools runs too (conftest stub: Docker unavailable) and still ends done.
+            assert set(jobs) == {
+                "poll_project", "ingest_revision", "analyze_revision", "run_tools",
+            }
             assert {j.status for j in jobs.values()} == {"done"}
             for j in jobs.values():
                 assert TOKEN not in json.dumps([j.last_error, j.payload])

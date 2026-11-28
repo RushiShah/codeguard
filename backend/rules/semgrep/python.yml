@@ -1,0 +1,124 @@
+rules:
+  - id: codeguard.python.eval-exec
+    message: eval()/exec() is called on a value that is not a string literal.
+    severity: ERROR
+    languages: [python]
+    patterns:
+      - pattern-either:
+          - pattern: eval($CODE, ...)
+          - pattern: exec($CODE, ...)
+      - pattern-not: eval("...", ...)
+      - pattern-not: exec("...", ...)
+    metadata:
+      severity: high
+      confidence: medium
+      category: code-injection
+      why: >-
+        Evaluating dynamic input runs arbitrary Python code with the privileges of the
+        application if any part of that input can be influenced by an attacker.
+      fix: >-
+        Avoid eval/exec. Parse data with ast.literal_eval or json.loads, or dispatch to an
+        explicit allow-list of functions.
+
+  - id: codeguard.python.subprocess-shell-true
+    message: A shell command (subprocess shell=True, os.system, os.popen) is not a string literal.
+    severity: ERROR
+    languages: [python]
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.$FUNC($CMD, ..., shell=True, ...)
+          - pattern: os.system($CMD)
+          - pattern: os.popen($CMD, ...)
+      - pattern-not: subprocess.$FUNC("...", ..., shell=True, ...)
+      - pattern-not: os.system("...")
+      - pattern-not: os.popen("...", ...)
+    metadata:
+      severity: high
+      confidence: medium
+      category: command-injection
+      why: >-
+        With a shell, metacharacters in any interpolated value (; | && $()) run extra
+        commands, so untrusted input becomes command injection.
+      fix: >-
+        Pass the command as a list of arguments with shell=False (the default) and never
+        build command strings from input.
+
+  - id: codeguard.python.sql-string-format
+    message: SQL passed to execute() is built with string formatting or concatenation.
+    severity: ERROR
+    languages: [python]
+    patterns:
+      - pattern-either:
+          - pattern: $CUR.execute("..." % $ARGS, ...)
+          - pattern: $CUR.execute("...".format(...), ...)
+          - pattern: $CUR.execute(f"...", ...)
+          - pattern: $CUR.execute("..." + $X, ...)
+          - pattern: $CUR.execute("..." + $X + "...", ...)
+          - pattern: $CUR.executemany("..." % $ARGS, ...)
+          - pattern: $CUR.executemany("...".format(...), ...)
+          - pattern: $CUR.executemany(f"...", ...)
+          - pattern: $CUR.executemany("..." + $X, ...)
+          - pattern: $CUR.executemany("..." + $X + "...", ...)
+      # f"..." also matches an f-string with no {} field; "..." matches exactly those
+      # constant strings (and plain literals) but not f-strings that interpolate.
+      - pattern-not: $CUR.execute("...", ...)
+      - pattern-not: $CUR.executemany("...", ...)
+    metadata:
+      severity: high
+      confidence: medium
+      category: sql-injection
+      why: >-
+        Values formatted into the SQL text are interpreted as SQL, so input containing
+        quotes can change the query (SQL injection).
+      fix: >-
+        Use parameterised queries: keep the SQL constant and pass values separately, e.g.
+        cur.execute("SELECT ... WHERE id = %s", (user_id,)).
+
+  - id: codeguard.python.yaml-unsafe-load
+    message: yaml.load() without a safe Loader can construct arbitrary Python objects.
+    severity: ERROR
+    languages: [python]
+    pattern-either:
+      - patterns:
+          - pattern: yaml.load(...)
+          - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+          - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader, ...)
+          - pattern-not: yaml.load(..., Loader=SafeLoader, ...)
+          - pattern-not: yaml.load(..., Loader=CSafeLoader, ...)
+          - pattern-not: yaml.load($DATA, yaml.SafeLoader)
+          - pattern-not: yaml.load($DATA, yaml.CSafeLoader)
+          - pattern-not: yaml.load($DATA, SafeLoader)
+          - pattern-not: yaml.load($DATA, CSafeLoader)
+      - pattern: yaml.unsafe_load(...)
+      - pattern: yaml.load_all(..., Loader=yaml.Loader, ...)
+      - pattern: yaml.load_all(..., Loader=yaml.UnsafeLoader, ...)
+    metadata:
+      severity: high
+      confidence: high
+      category: insecure-deserialization
+      why: >-
+        PyYAML's full and unsafe loaders can instantiate arbitrary Python objects from
+        tags in the document, which leads to code execution on untrusted YAML.
+      fix: Use yaml.safe_load() (or Loader=yaml.SafeLoader).
+
+  - id: codeguard.python.pickle-loads
+    message: pickle deserialises data, which can execute code if the data is untrusted.
+    severity: WARNING
+    languages: [python]
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: cPickle.loads(...)
+      - pattern: cPickle.load(...)
+      - pattern: _pickle.loads(...)
+      - pattern: _pickle.load(...)
+    metadata:
+      severity: medium
+      confidence: medium
+      category: insecure-deserialization
+      why: >-
+        Unpickling runs code chosen by whoever produced the bytes; loading pickles that
+        could come from users, the network or shared storage leads to code execution.
+      fix: >-
+        Use a data-only format such as JSON for anything that may be untrusted, or sign
+        the payload (HMAC) and verify it before unpickling.

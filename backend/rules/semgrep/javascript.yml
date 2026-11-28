@@ -1,0 +1,88 @@
+rules:
+  - id: codeguard.javascript.eval
+    message: eval() is called on a value that is not a string literal.
+    severity: ERROR
+    languages: [javascript, typescript]
+    patterns:
+      - pattern: eval($CODE)
+      - pattern-not: eval("...")
+    metadata:
+      severity: high
+      confidence: medium
+      category: code-injection
+      why: >-
+        eval runs its argument as JavaScript; if any part comes from user input, the
+        attacker's code runs in the page or the Node.js process.
+      fix: >-
+        Remove eval. Use JSON.parse for data and explicit lookups or functions for
+        dynamic behaviour.
+
+  - id: codeguard.javascript.innerhtml-assignment
+    message: A non-literal value is assigned to innerHTML/outerHTML.
+    severity: WARNING
+    languages: [javascript, typescript]
+    patterns:
+      - pattern-either:
+          - pattern: $EL.innerHTML = $VALUE
+          - pattern: $EL.innerHTML += $VALUE
+          - pattern: $EL.outerHTML = $VALUE
+      - pattern-not: $EL.innerHTML = "..."
+      - pattern-not: $EL.innerHTML += "..."
+      - pattern-not: $EL.outerHTML = "..."
+    metadata:
+      severity: medium
+      confidence: medium
+      category: xss
+      why: >-
+        HTML assigned to innerHTML is parsed and can run script (e.g. via event-handler
+        attributes), so unescaped user data leads to cross-site scripting.
+      fix: >-
+        Use textContent for text, build elements with createElement, or sanitise the HTML
+        with a vetted library such as DOMPurify.
+
+  - id: codeguard.javascript.child-process-exec-concat
+    message: A shell command for child_process exec is built from concatenation or a template.
+    severity: ERROR
+    languages: [javascript, typescript]
+    patterns:
+      - pattern-either:
+          # Semgrep resolves these through require/import bindings: a variable holding
+          # require("child_process"), `import * as`, destructured and named imports.
+          - pattern: child_process.$EXEC($CMD, ...)
+          - pattern: require("child_process").$EXEC($CMD, ...)
+          # Forms the resolution misses: default import and the node: prefix.
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      $CP = require("child_process");
+                      ...
+                  - pattern-inside: |
+                      $CP = require("node:child_process");
+                      ...
+                  - pattern-inside: |
+                      import * as $CP from "child_process";
+                      ...
+                  - pattern-inside: |
+                      import $CP from "child_process";
+                      ...
+              - pattern: $CP.$EXEC($CMD, ...)
+      - metavariable-regex:
+          metavariable: $EXEC
+          regex: ^(exec|execSync)$
+      - metavariable-pattern:
+          metavariable: $CMD
+          pattern-either:
+            - pattern: '"..." + $X'
+            - pattern: $X + "..."
+            - pattern: '"..." + $X + "..."'
+            - pattern: '`...${$X}...`'
+    metadata:
+      severity: high
+      confidence: medium
+      category: command-injection
+      why: >-
+        exec runs the string through a shell, so metacharacters in any concatenated value
+        run additional commands (command injection).
+      fix: >-
+        Use execFile or spawn with an argument array and no shell, and validate input
+        against an allow-list.

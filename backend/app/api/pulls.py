@@ -1,9 +1,10 @@
 import uuid
 from datetime import datetime
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.api.projects import ProjectOut, _get_project
@@ -11,14 +12,18 @@ from app.auth import require_user
 from app.config import Settings, get_settings
 from app.db import get_session
 from app.models import (
+    Finding,
     Project,
     PullRequest,
     PullRequestFile,
     PullRequestRevision,
     RevisionAnalysis,
+    ToolRun,
 )
 from app.org import get_or_create_default_org
 from app.review.jobs import enqueue
+from app.review.tools.normalize import SEVERITIES
+from app.review.tools.runner import BUILTIN_ADAPTERS
 
 router = APIRouter(tags=["pulls"], dependencies=[Depends(require_user)])
 
@@ -95,6 +100,62 @@ class AnalysisOut(BaseModel):
     impacts: list
     stats: dict
     created_at: datetime
+
+
+class FindingOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    tool: str
+    rule_id: str
+    severity: str
+    confidence: str
+    source: str
+    title: str
+    description: str
+    path: str
+    start_line: int
+    end_line: int
+    snippet: str
+    why: str
+    suggested_fix: str | None
+    in_diff: bool
+
+
+class FindingsPage(BaseModel):
+    items: list[FindingOut]
+    total: int
+
+
+class ToolRunOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    tool: str
+    status: str
+    duration_ms: int
+    findings_total: int
+    findings_stored: int
+    error: str | None
+
+
+InDiffFilter = Literal["true", "false", "all"]
+SeverityFilter = Literal[SEVERITIES]  # type: ignore[valid-type]
+ToolFilter = Literal[tuple(BUILTIN_ADAPTERS)]  # type: ignore[valid-type]
+_SEVERITY_RANK = case(
+    {s: i for i, s in enumerate(SEVERITIES)}, value=Finding.severity, else_=len(SEVERITIES)
+)
+
+
+def _org_revision(session: Session, revision_id: uuid.UUID) -> PullRequestRevision:
+    org = get_or_create_default_org(session)
+    rev = session.scalars(
+        select(PullRequestRevision).where(
+            PullRequestRevision.id == revision_id, PullRequestRevision.organization_id == org.id
+        )
+    ).first()
+    if rev is None:
+        raise HTTPException(status_code=404, detail="revision not found")
+    return rev
 
 
 def _github_project(session: Session, project_id: uuid.UUID) -> Project:
@@ -240,3 +301,53 @@ def get_revision_analysis(
     if analysis is None:
         raise HTTPException(status_code=404, detail="no analysis yet")
     return analysis
+
+
+@router.get("/revisions/{revision_id}/findings", response_model=FindingsPage)
+def list_revision_findings(
+    revision_id: uuid.UUID,
+    in_diff: InDiffFilter = "true",
+    severity: SeverityFilter | None = None,
+    tool: ToolFilter | None = None,
+    limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0, le=2**31 - 1),
+    session: Session = Depends(get_session),
+) -> FindingsPage:
+    """Tool findings, in-diff first, then severity (critical first), path, line and id.
+
+    ``total`` counts every row matching the filters. A revision without findings (not
+    scanned yet, or clean) gives an empty page; 404 "revision not found".
+    """
+    rev = _org_revision(session, revision_id)
+    conditions = [Finding.revision_id == rev.id, Finding.organization_id == rev.organization_id]
+    if in_diff != "all":
+        conditions.append(Finding.in_diff.is_(in_diff == "true"))
+    if severity is not None:
+        conditions.append(Finding.severity == severity)
+    if tool is not None:
+        conditions.append(Finding.tool == tool)
+    total = session.scalar(select(func.count()).select_from(Finding).where(*conditions))
+    rows = session.scalars(
+        select(Finding)
+        .where(*conditions)
+        .order_by(
+            Finding.in_diff.desc(), _SEVERITY_RANK, Finding.path, Finding.start_line, Finding.id
+        )
+        .limit(limit)
+        .offset(offset)
+    )
+    return FindingsPage(items=[FindingOut.model_validate(f) for f in rows], total=total or 0)
+
+
+@router.get("/revisions/{revision_id}/tool-runs", response_model=list[ToolRunOut])
+def list_revision_tool_runs(
+    revision_id: uuid.UUID, session: Session = Depends(get_session)
+) -> list[ToolRunOut]:
+    """One row per tool run on the revision, by tool name; empty until the tools job ran."""
+    rev = _org_revision(session, revision_id)
+    rows = session.scalars(
+        select(ToolRun)
+        .where(ToolRun.revision_id == rev.id, ToolRun.organization_id == rev.organization_id)
+        .order_by(ToolRun.tool)
+    )
+    return [ToolRunOut.model_validate(r) for r in rows]

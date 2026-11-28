@@ -1,0 +1,19 @@
+# Gitleaks configuration for AI CodeGuard. This is the only config gitleaks uses:
+# the adapter always passes --config /rules/gitleaks.toml, so a repository's own
+# .gitleaks.toml is never read.
+title = "AI CodeGuard gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Dependency, build output, VCS metadata, lock files and minified bundles"
+paths = [
+    '(^|/)node_modules/',
+    '(^|/)vendor/',
+    '(^|/)dist/',
+    '(^|/)build/',
+    '(^|/)\.git/',
+    '(^|/)(package-lock\.json|composer\.lock|yarn\.lock|poetry\.lock)$',
+    '\.min\.js$',
+]

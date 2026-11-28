@@ -23,6 +23,24 @@ class Settings(BaseSettings):
     max_base_files: int = 100
     risk_high_callers: int = 10
     risk_medium_callers: int = 3
+    # Deterministic analysis tools in Docker (Plan 2C).
+    docker_bin: str = "docker"
+    # Env TOOLS_ENABLED is a JSON list.
+    tools_enabled: list[str] = ["semgrep", "gitleaks", "ruff"]
+    semgrep_image: str = "semgrep/semgrep:1.99.0"
+    gitleaks_image: str = "zricethezav/gitleaks:v8.21.2"
+    ruff_image: str = "ghcr.io/astral-sh/ruff:0.8.4"
+    tool_timeout_seconds: int = 180
+    tools_total_budget_seconds: int = 600
+    tool_memory: str = "1g"
+    tool_cpus: str = "1.0"
+    tool_pids_limit: int = 256
+    tool_max_output_bytes: int = 20 * 1024 * 1024
+    max_findings_per_tool: int = 500
+    ruff_select: str = "E9,F63,F7,F82"
+    extra_semgrep_rules_dir: str | None = None
+    # Relative to backend/.
+    rules_dir: str = "rules"
     # Accepted Host header values (DNS-rebinding defense). Env ALLOWED_HOSTS is a JSON list.
     allowed_hosts: list[str] = ["127.0.0.1", "localhost"]
     # Serve /docs, /redoc and /openapi.json only when true.

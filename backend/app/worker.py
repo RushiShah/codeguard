@@ -39,11 +39,20 @@ from app.review.github_api import GitHubApi
 from app.review.ingest import ingest_revision
 from app.review.jobs import claim_next, complete, enqueue, fail
 from app.review.poller import poll_project
+from app.review.tools.runner import run_tools
 
 log = logging.getLogger(__name__)
 
 POLL_SLEEP_S = 5
 MAX_BACKOFF_S = 900
+# A running job whose lease is older than this is re-claimed by claim_next. The run_tools
+# job holds its lease (and an idle read transaction) while the containers run: at most
+# TOOLS_TOTAL_BUDGET_SECONDS until the last tool starts, plus that tool's
+# TOOL_TIMEOUT_SECONDS and the sandbox's bounded teardown (about 100 s); the defaults
+# (600 + 180 + 100) stay below this. _preflight refuses to start the worker otherwise.
+JOB_LEASE_S = 900
+# The sandbox's worst-case teardown after a tool's own timeout (see sandbox._cleanup).
+_TEARDOWN_S = 100
 
 
 class _TokenNotConfigured(Exception):
@@ -70,6 +79,14 @@ def _utcnow() -> datetime:
 def _preflight(settings: Settings) -> int:
     if not (settings.github_token or "").strip():
         log.error("GITHUB_TOKEN is not set; the review worker cannot start")
+        return 2
+    worst = settings.tools_total_budget_seconds + settings.tool_timeout_seconds + _TEARDOWN_S
+    if settings.tools_enabled and worst >= JOB_LEASE_S:
+        log.error(
+            "TOOLS_TOTAL_BUDGET_SECONDS + TOOL_TIMEOUT_SECONDS + %d s teardown (%d s) must "
+            "stay below the %d s job lease; the review worker cannot start",
+            _TEARDOWN_S, worst, JOB_LEASE_S,
+        )
         return 2
     return 0
 
@@ -144,11 +161,13 @@ def _handle_ingest(session, claim, store, make_api, fetcher, token, settings):
         return None
     snapshot_id = revision.snapshot_id
     if revision.status == "ready":
-        # Same transaction as the ingest result: the job is visible only if the ingest commits.
-        # A dedupe hit (None) is fine. If enqueue fails, the caller rolls back and must not be
-        # left with an orphaned snapshot directory, so clean it up here.
+        # Same transaction as the ingest result: the jobs are visible only if the ingest
+        # commits. A dedupe hit (None) is fine. If either enqueue fails, the caller rolls back
+        # and must not be left with an orphaned snapshot directory, so clean it up here.
         try:
-            enqueue(session, "analyze_revision", f"analyze:{rid}", {"revision_id": str(rid)})
+            payload = {"revision_id": str(rid)}
+            enqueue(session, "analyze_revision", f"analyze:{rid}", payload)
+            enqueue(session, "run_tools", f"tools:{rid}", dict(payload))
         except BaseException:
             _delete_snapshot(store, snapshot_id)
             raise
@@ -172,10 +191,31 @@ def _handle_analyze(session, claim, store, make_api, fetcher, token, settings):
     return None  # creates no snapshot
 
 
+def _handle_tools(session, claim, store, make_api, fetcher, token, settings):
+    """Run the deterministic tools on a ready revision. Uses no GitHub API and no token.
+
+    A tool that is unavailable, fails or times out is recorded in tool_runs and the job
+    still completes; only unexpected errors (database, ...) fail or retry the job.
+    The handler's read transaction stays open (no row locks) while the containers run:
+    run_tools loads its rows on this session first and never commits (see JOB_LEASE_S).
+    """
+    rid = _uuid(claim.payload.get("revision_id"))
+    revision = session.get(PullRequestRevision, rid) if rid else None
+    if revision is None or revision.status != "ready":
+        return None  # nothing to scan; not an error
+    pr = session.get(PullRequest, revision.pull_request_id)
+    project = session.get(Project, pr.project_id) if pr else None
+    if project is None or not project.review_enabled:
+        return None  # review turned off since the job was queued
+    run_tools(session, store, revision, settings)
+    return None  # creates no snapshot
+
+
 _HANDLERS = {
     "poll_project": _handle_poll,
     "ingest_revision": _handle_ingest,
     "analyze_revision": _handle_analyze,
+    "run_tools": _handle_tools,
 }
 
 
@@ -285,7 +325,7 @@ def run_one(
 ) -> bool:
     settings = settings or get_settings()
     with session_factory() as session:
-        job = claim_next(session, now=now)
+        job = claim_next(session, now=now, lock_timeout_s=JOB_LEASE_S)
         if job is None:
             session.rollback()
             return False

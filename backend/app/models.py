@@ -173,11 +173,68 @@ class RevisionAnalysis(_Common, Base):
     stats: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
+class ToolRun(_Common, Base):
+    __tablename__ = "tool_runs"
+    __table_args__ = (
+        UniqueConstraint("revision_id", "tool", name="uq_tool_runs_revision_id_tool"),
+        CheckConstraint(
+            "status in ('ok','unavailable','timeout','failed','output_too_large')",
+            name="ck_tool_runs_status",
+        ),
+    )
+
+    revision_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("pull_request_revisions.id"), index=True
+    )
+    tool: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16))
+    version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer)
+    findings_total: Mapped[int] = mapped_column(Integer)
+    findings_stored: Mapped[int] = mapped_column(Integer)
+    error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class Finding(_Common, Base):
+    __tablename__ = "findings"
+    __table_args__ = (
+        UniqueConstraint("revision_id", "fingerprint", name="uq_findings_revision_id_fingerprint"),
+        CheckConstraint(
+            "severity in ('critical','high','medium','low','info')", name="ck_findings_severity"
+        ),
+        CheckConstraint("confidence in ('high','medium','low')", name="ck_findings_confidence"),
+        CheckConstraint("source in ('tool_confirmed','ai_suspected')", name="ck_findings_source"),
+        Index("ix_findings_revision_id_in_diff", "revision_id", "in_diff"),
+    )
+
+    revision_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("pull_request_revisions.id"), index=True
+    )
+    tool: Mapped[str] = mapped_column(String(32))
+    rule_id: Mapped[str] = mapped_column(String(255))
+    severity: Mapped[str] = mapped_column(String(16))
+    confidence: Mapped[str] = mapped_column(String(16))
+    source: Mapped[str] = mapped_column(
+        String(16), default="tool_confirmed", server_default="tool_confirmed"
+    )
+    title: Mapped[str] = mapped_column(String(512))
+    description: Mapped[str] = mapped_column(Text)
+    path: Mapped[str] = mapped_column(String(1024))
+    start_line: Mapped[int] = mapped_column(Integer)
+    end_line: Mapped[int] = mapped_column(Integer)
+    snippet: Mapped[str] = mapped_column(Text)
+    why: Mapped[str] = mapped_column(Text)
+    suggested_fix: Mapped[str | None] = mapped_column(Text, nullable=True)
+    in_diff: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    fingerprint: Mapped[str] = mapped_column(String(64))
+
+
 class Job(_Common, Base):
     __tablename__ = "jobs"
     __table_args__ = (
         CheckConstraint(
-            "kind in ('poll_project','ingest_revision','analyze_revision')", name="ck_jobs_kind"
+            "kind in ('poll_project','ingest_revision','analyze_revision','run_tools')",
+            name="ck_jobs_kind",
         ),
         CheckConstraint("status in ('queued','running','done','failed')", name="ck_jobs_status"),
         Index(
