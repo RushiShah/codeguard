@@ -665,3 +665,104 @@ def test_info_log_per_tool_has_counts_only(session, store, ctx, caplog):
     for record in caplog.records:
         assert SECRET not in record.getMessage()
         assert "creds.py" not in record.getMessage()
+
+
+# --- review fixes: secret lines in other tools' snippets, robustness ------------------
+
+MARK = "***REDACTED (secret detected on this line)***"
+
+
+def leak_adapter(*lines):
+    return FakeAdapter("gitleaks", [
+        f("creds.py", n, tool="gitleaks", rule=f"leak{n}", snippet='aws_key = "***REDACTED***"')
+        for n in lines
+    ], image="img/gitleaks")
+
+
+def test_other_tools_snippets_redact_secret_lines(session, store, ctx):
+    rev = make_rev(session, store, ctx, files={"creds.py": CREDS})
+    sem = FakeAdapter("semgrep", [
+        f("creds.py", 1, tool="semgrep", rule="rebuilt"),
+        f("creds.py", 1, 2, tool="semgrep", rule="multi"),
+        f("creds.py", 1, tool="semgrep", rule="own", snippet=f'aws_key = "{SECRET}"\nother = 1'),
+        f("creds.py", 2, tool="semgrep", rule="clean"),
+    ], image="img/semgrep")
+    # semgrep runs before gitleaks: redaction must still see gitleaks' lines.
+    go(session, store, rev, [sem, leak_adapter(1)])
+    rows = {r.rule_id: r for r in findings(session, rev, "semgrep")}
+    assert rows["rebuilt"].snippet == MARK
+    assert rows["multi"].snippet == MARK + "\nother = 1"
+    assert rows["own"].snippet == MARK + "\nother = 1"
+    assert rows["clean"].snippet == "other = 1"
+    assert rows["rebuilt"].fingerprint == hashlib.sha256(
+        f"semgrep|rebuilt|creds.py|1|{MARK}".encode()
+    ).hexdigest()
+    for row in [*findings(session, rev), *tool_runs(session, rev).values()]:
+        for value in columns(row):
+            assert SECRET not in str(value)
+
+
+def test_stored_gitleaks_rows_redact_when_gitleaks_not_rerun(session, store, ctx):
+    rev = make_rev(session, store, ctx, files={"creds.py": CREDS})
+    go(session, store, rev, [leak_adapter(1)])
+    sem = FakeAdapter("semgrep", [f("creds.py", 1, tool="semgrep")], image="img/semgrep")
+    go(session, store, rev, [sem])
+    assert [r.snippet for r in findings(session, rev, "semgrep")] == [MARK]
+
+
+def test_secret_lines_include_gitleaks_findings_dropped_by_cap(session, store, ctx):
+    rev = make_rev(session, store, ctx, files={"creds.py": CREDS})
+    sem = FakeAdapter("semgrep", [f("creds.py", 2, tool="semgrep")], image="img/semgrep")
+    go(session, store, rev, [leak_adapter(1, 2), sem], max_findings_per_tool=1)
+    assert tool_runs(session, rev)["gitleaks"].findings_stored == 1
+    assert [r.snippet for r in findings(session, rev, "semgrep")] == [MARK]
+
+
+def test_run_value_error_recorded_as_failed(session, store, ctx, caplog):
+    rev = make_rev(session, store, ctx)
+    run = FakeRun({"img/one": ValueError(f"unsupported character in mount source: {SECRET}")})
+    one = FakeAdapter("one", image="img/one")
+    two = FakeAdapter("two", [f(start=1, tool="two")], image="img/two")
+    with caplog.at_level(logging.DEBUG, logger="app.review.tools.runner"):
+        go(session, store, rev, [one, two], run=run)
+    runs = tool_runs(session, rev)
+    assert (runs["one"].status, runs["one"].error) == ("failed", "tool run failed")
+    assert runs["two"].status == "ok"
+    assert all(SECRET not in r.getMessage() for r in caplog.records)
+    assert any("ValueError" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("exc", [TypeError("t"), KeyError("k"), AttributeError("a")])
+def test_any_parse_exception_is_unparseable(session, store, ctx, exc):
+    rev = make_rev(session, store, ctx)
+    go(session, store, rev, [FakeAdapter(error=exc)])
+    tr = tool_runs(session, rev)["fake"]
+    assert (tr.status, tr.error) == ("failed", "unparseable tool output")
+
+
+def test_reversed_and_non_positive_ranges_ignored(session, store, ctx):
+    rev = make_rev(session, store, ctx, ranges={"app.py": [[9, 8], [0, 3], [-5, 2]]})
+    go(session, store, rev, [FakeAdapter(findings=[f(start=1), f(start=8, end=9, rule="b")])])
+    assert [r.in_diff for r in findings(session, rev)] == [False, False]
+
+
+def test_overlong_path_dropped_not_truncated():
+    from app.review.tools import runner
+
+    long_path = "a/" * 600 + "x.py"
+
+    class AnyFiles:
+        def get(self, path):
+            return APP
+
+    assert runner._normalize("fake", f(long_path, 1), AnyFiles(), {}, {}) is None
+    assert runner._normalize("fake", f("x.py", 1), AnyFiles(), {}, {}) is not None
+
+
+def test_adapter_with_none_env_and_mask_paths(session, store, ctx):
+    rev = make_rev(session, store, ctx)
+    adapter = FakeAdapter(env={"X": "1"})
+    adapter.env = None
+    adapter.mask_paths = None
+    run = go(session, store, rev, [adapter])
+    assert run.specs[0].env == {} and run.specs[0].mask_files == []

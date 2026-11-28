@@ -9,7 +9,9 @@ unexpected exception propagates after the savepoint is rolled back (job retry).
 Tool output is untrusted: findings are kept only for non-binary files of the revision's
 snapshot, with lines clamped into the file, and every stored string is cleaned and
 truncated. Only fixed error strings are stored, never stderr or exception text. Secret
-findings keep the adapter's redacted snippet and are never re-sliced from the snapshot.
+findings keep the adapter's redacted snippet and are never re-sliced from the snapshot;
+in every other tool's snippet, each line a secret finding covers (this run's, or the
+stored rows of a secret tool not re-run) is replaced by a fixed marker line.
 """
 
 import hashlib
@@ -60,6 +62,10 @@ ERR_FAILED = "tool run failed"
 ERR_UNPARSEABLE = "unparseable tool output"
 ERR_BUDGET = "time budget exhausted"
 ERR_NO_SNAPSHOT_DIR = "snapshot directory not available"
+# Replaces, in other tools' snippets, every line on which a secret tool found a secret.
+SECRET_LINE_MARKER = "***REDACTED (secret detected on this line)***"
+
+SecretLines = dict[str, set[int]]
 
 
 @dataclass
@@ -102,8 +108,20 @@ def _ranges(raw: object) -> list[tuple[int, int]]:
         start, end = entry
         if any(isinstance(v, bool) or not isinstance(v, int) for v in (start, end)):
             continue
+        if start < 1 or end < start:  # reversed, zero or negative: not a line range
+            continue
         out.append((start, end))
     return out
+
+
+def _redact_lines(snippet: str, start: int, secret_lines: set[int]) -> str:
+    """Replace each snippet line that maps (by offset from ``start``) to a secret line."""
+    if not snippet or not secret_lines:
+        return snippet
+    lines = snippet.split("\n")
+    return "\n".join(
+        SECRET_LINE_MARKER if start + i in secret_lines else line for i, line in enumerate(lines)
+    )
 
 
 def _fingerprint(tool: str, rule_id: str, path: str, start: int, snippet: str) -> str:
@@ -135,25 +153,45 @@ class _Files:
         return data
 
 
-def _normalize(
-    tool: str,
-    raw: ToolFinding,
-    files: _Files,
-    ranges: dict[str, list[tuple[int, int]]],
-) -> _Stored | None:
+def _is_secret(tool: str, raw: ToolFinding) -> bool:
+    return tool in SECRET_TOOLS or raw.tool in SECRET_TOOLS
+
+
+def _validate(raw: ToolFinding, files: _Files) -> tuple[bytes, int, int] | None:
+    """(file data, start, end) for a finding on a real line of a text file, else None."""
+    if not isinstance(raw.path, str) or len(raw.path) > _PATH_MAX:
+        return None
     data = files.get(raw.path)
     if data is None:
         return None
     lines = clamp_lines(raw.start_line, raw.end_line, _line_count(data))
     if lines is None:
         return None
-    start, end = lines
+    return data, lines[0], lines[1]
+
+
+def _normalize(
+    tool: str,
+    raw: ToolFinding,
+    files: _Files,
+    ranges: dict[str, list[tuple[int, int]]],
+    secret_lines: SecretLines,
+) -> _Stored | None:
+    valid = _validate(raw, files)
+    if valid is None:
+        return None
+    data, start, end = valid
 
     snippet = raw.snippet if isinstance(raw.snippet, str) else ""
-    secret = tool in SECRET_TOOLS or raw.tool in SECRET_TOOLS
-    if not snippet and not secret:
-        snippet = line_slice(data, start, end, _SNIPPET_MAX)
-    snippet = bounded(snippet, _SNIPPET_MAX)
+    if _is_secret(tool, raw):
+        # Keep the adapter's redacted snippet exactly: re-slicing would restore the secret.
+        snippet = bounded(snippet, _SNIPPET_MAX)
+    else:
+        if not snippet:
+            snippet = line_slice(data, start, end, _SNIPPET_MAX)
+        # Redact before truncating and fingerprinting: a secret line never reaches storage.
+        snippet = bounded(_redact_lines(snippet, start, secret_lines.get(raw.path, set())),
+                          _SNIPPET_MAX)
 
     rule_id = bounded(raw.rule_id, _RULE_MAX) or "unknown"
     path = bounded(raw.path, _PATH_MAX)
@@ -181,12 +219,13 @@ def _collect(
     parsed: list[ToolFinding],
     files: _Files,
     ranges: dict[str, list[tuple[int, int]]],
+    secret_lines: SecretLines,
     cap: int,
 ) -> tuple[list[_Stored], int]:
     """Validated, deduplicated findings sorted for the cap; (kept, total before cap)."""
     seen: dict[str, _Stored] = {}
     for raw in parsed:
-        stored = _normalize(tool, raw, files, ranges)
+        stored = _normalize(tool, raw, files, ranges, secret_lines)
         if stored is not None and stored.fingerprint not in seen:
             seen[stored.fingerprint] = stored
     ordered = sorted(
@@ -220,15 +259,20 @@ def _run_one(
     settings: Settings,
     spec: ContainerSpec,
     run: Callable[[ContainerSpec, Settings], ContainerResult],
-    files: _Files,
-    ranges: dict[str, list[tuple[int, int]]],
-) -> _Outcome:
+) -> tuple[_Outcome, list[ToolFinding] | None]:
+    """Run one tool; (outcome without findings, parsed findings or None on failure)."""
     tool = bounded(adapter.name, _TOOL_MAX)
-    result = run(spec, settings)
+    try:
+        result = run(spec, settings)
+    except ValueError as exc:
+        # Sandbox input checks (mount source, mask path, env). Type name only: the
+        # message can carry paths.
+        log.warning("tools: %s could not start (%s)", tool, type(exc).__name__)
+        return _Outcome(tool, "failed", 0, ERR_FAILED), None
     duration = max(int(result.duration_ms or 0), 0)
 
-    def failed(status: str, error: str) -> _Outcome:
-        return _Outcome(tool, status, duration, bounded(error, _ERROR_MAX))
+    def failed(status: str, error: str) -> tuple[_Outcome, None]:
+        return _Outcome(tool, status, duration, bounded(error, _ERROR_MAX)), None
 
     if result.status == "timeout":
         return failed("timeout", ERR_TIMEOUT)
@@ -241,11 +285,15 @@ def _run_one(
     if result.exit_code not in adapter.ok_exit_codes:
         return failed("failed", f"tool exited with code {result.exit_code}")
     try:
-        parsed = adapter.parse(result.stdout)
-    except (ValueError, RecursionError):
+        parsed = list(adapter.parse(result.stdout))
+    except Exception as exc:  # hostile output can break a parser in any way
+        log.warning("tools: %s output unparseable (%s)", tool, type(exc).__name__)
         return failed("failed", ERR_UNPARSEABLE)
-    kept, total = _collect(tool, parsed, files, ranges, settings.max_findings_per_tool)
-    return _Outcome(tool, "ok", duration, None, kept, total)
+    return _Outcome(tool, "ok", duration), parsed
+
+
+def _add_lines(lines: SecretLines, path: str, start: int, end: int) -> None:
+    lines.setdefault(path, set()).update(range(start, end + 1))
 
 
 def run_tools(
@@ -263,6 +311,7 @@ def run_tools(
     snapshot_id = revision.snapshot_id
     selected = list(_select_adapters(settings) if adapters is None else adapters)
     started = clock()
+    names = [bounded(a.name, _TOOL_MAX) for a in selected]
 
     # Load everything first: no lock is held across the container runs.
     snapshot_files = session.execute(
@@ -281,6 +330,18 @@ def run_tools(
         ranges[path] = _ranges(changed)
     files = _Files(store, snapshot_id, text_paths)
 
+    # Lines holding a secret: from stored secret-tool rows of tools not re-run now, plus
+    # (below) this run's secret findings. Other tools' snippets never show those lines.
+    secret_lines: SecretLines = {}
+    kept_secret_tools = sorted(SECRET_TOOLS - set(names))
+    if kept_secret_tools:
+        for path, start, end in session.execute(
+            select(Finding.path, Finding.start_line, Finding.end_line).where(
+                Finding.revision_id == revision.id, Finding.tool.in_(kept_secret_tools)
+            )
+        ):
+            _add_lines(secret_lines, path, start, max(end, start))
+
     src_dir: Path | None
     try:
         src_dir = store.path_for(snapshot_id)  # type: ignore[attr-defined]
@@ -288,27 +349,41 @@ def run_tools(
         src_dir = None
     rules_dir = resolve_rules_dir(settings)
 
-    outcomes: list[_Outcome] = []
-    for adapter in selected:
-        tool = bounded(adapter.name, _TOOL_MAX)
+    runs: list[tuple[_Outcome, list[ToolFinding] | None]] = []
+    for adapter, tool in zip(selected, names):
         if src_dir is None:
-            outcome = _Outcome(tool, "unavailable", 0, ERR_NO_SNAPSHOT_DIR)
-        elif clock() - started >= settings.tools_total_budget_seconds:
-            outcome = _Outcome(tool, "failed", 0, ERR_BUDGET)
-        else:
-            masks: list[str] = []
-            for p in getattr(adapter, "mask_paths", ()):
-                if p in all_paths and p not in masks:
-                    masks.append(p)
-            spec = ContainerSpec(
-                image=adapter.image(settings),
-                args=adapter.spec_args(settings),
-                src_dir=src_dir,
-                rules_dir=rules_dir if adapter.uses_rules else None,
-                mask_files=masks,
-                env=dict(getattr(adapter, "env", {})),
+            runs.append((_Outcome(tool, "unavailable", 0, ERR_NO_SNAPSHOT_DIR), None))
+            continue
+        if clock() - started >= settings.tools_total_budget_seconds:
+            runs.append((_Outcome(tool, "failed", 0, ERR_BUDGET), None))
+            continue
+        masks: list[str] = []
+        for p in getattr(adapter, "mask_paths", None) or ():
+            if p in all_paths and p not in masks:
+                masks.append(p)
+        spec = ContainerSpec(
+            image=adapter.image(settings),
+            args=adapter.spec_args(settings),
+            src_dir=src_dir,
+            rules_dir=rules_dir if adapter.uses_rules else None,
+            mask_files=masks,
+            env=dict(getattr(adapter, "env", None) or {}),
+        )
+        runs.append(_run_one(adapter, settings, spec, run))
+
+    # Every validated secret finding counts, including ones the cap or dedupe drops later.
+    for outcome, parsed in runs:
+        for raw in parsed or ():
+            if _is_secret(outcome.tool, raw) and (valid := _validate(raw, files)) is not None:
+                _add_lines(secret_lines, raw.path, valid[1], valid[2])
+
+    outcomes: list[_Outcome] = []
+    for outcome, parsed in runs:
+        if parsed is not None:
+            outcome.findings, outcome.findings_total = _collect(
+                outcome.tool, parsed, files, ranges, secret_lines,
+                settings.max_findings_per_tool,
             )
-            outcome = _run_one(adapter, settings, spec, run, files, ranges)
         outcomes.append(outcome)
         # Counts and fixed strings only: no repository text, no stderr, no token.
         log.info(
@@ -320,7 +395,6 @@ def run_tools(
 
     if not outcomes:
         return
-    names = [o.tool for o in outcomes]
     nested = session.begin_nested()
     try:
         session.execute(
