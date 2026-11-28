@@ -48,6 +48,15 @@ _CONFIDENCES = ("high", "medium", "low")
 _GENERIC_WHY = "Semgrep matched a code pattern associated with a security problem."
 _PREFIX = "codeguard."
 _NO_LINES = "requires login"
+# paths.skipped reasons that are deliberate (our --exclude list, .git, files no rule
+# targets), not coverage gaps.
+_EXPECTED_SKIPS = frozenset({
+    "cli_exclude_flags_match",
+    "cli_include_flags_do_not_match",
+    "always_skipped",
+    "wrong_language",
+    "irrelevant_rule",
+})  # "minified" is semgrep's own heuristic (an author can trigger it): counted as a gap.
 _TITLE_MAX = 512
 _TEXT_MAX = 2000
 _RULE_MAX = 200
@@ -119,6 +128,37 @@ class SemgrepAdapter:
             if finding is not None:
                 findings.append(finding)
         return findings
+
+    def scan_gaps(self, stdout: bytes) -> int:
+        """Files semgrep did not fully scan: distinct paths in ``errors[]`` (parse
+        failures, per-file timeouts, OOM) and in ``paths.skipped`` for an unexpected
+        reason, plus each error without a path. Only the count leaves this method:
+        error messages quote the scanned source.
+
+        semgrep 1.99 reports ``paths.skipped`` only with ``--verbose`` (which conflicts
+        with ``--quiet``), so files over ``--max-target-bytes`` are not counted (verified
+        live); the key is still read in case a version reports it.
+        """
+        data = json.loads(stdout.decode("utf-8"))
+        if not isinstance(data, dict):
+            return 0
+        paths: set[str] = set()
+        pathless = 0
+        errors = data.get("errors")
+        for item in errors if isinstance(errors, list) else ():
+            path = item.get("path") if isinstance(item, dict) else None
+            if isinstance(path, str) and path:
+                paths.add(path)
+            else:
+                pathless += 1
+        skipped = _dict(data.get("paths")).get("skipped")
+        for item in skipped if isinstance(skipped, list) else ():
+            if not isinstance(item, dict) or item.get("reason") in _EXPECTED_SKIPS:
+                continue
+            path = item.get("path")
+            if isinstance(path, str) and path:
+                paths.add(path)
+        return len(paths) + pathless
 
     def _finding(self, item: object) -> ToolFinding | None:
         if not isinstance(item, dict):

@@ -6,12 +6,15 @@ results are then written in one savepoint that replaces this revision's ``ToolRu
 ``Finding`` rows for the tools that were run, leaving other tools' rows alone. An
 unexpected exception propagates after the savepoint is rolled back (job retry).
 
-Tool output is untrusted: findings are kept only for non-binary files of the revision's
-snapshot, with lines clamped into the file, and every stored string is cleaned and
-truncated. Only fixed error strings are stored, never stderr or exception text. Secret
+Tool output is untrusted: findings are kept only for files of the revision's snapshot,
+with lines clamped into the file, and every stored string is cleaned and truncated. A file
+flagged binary (a NUL byte near the start, which an author controls) is never read: its
+findings keep the adapter's snippet and get only a sanity bound on their lines. Findings
+dropped because a file could not be read, and files an adapter reports as not fully
+scanned (``scan_gaps``), are counted in ``ToolRun.error`` while the status stays ``ok``. Only fixed error strings are stored, never stderr or exception text. Secret
 findings keep the adapter's redacted snippet and are never re-sliced from the snapshot;
-in every other tool's snippet, each line a secret finding covers (this run's, or the
-stored rows of a secret tool not re-run) is replaced by a fixed marker line.
+in every other tool's snippet, each line a secret finding covers (this run's, or any
+stored row of a secret tool, even one being re-run) is replaced by a fixed marker line.
 """
 
 import hashlib
@@ -63,6 +66,9 @@ ERR_FAILED = "tool run failed"
 ERR_UNPARSEABLE = "unparseable tool output"
 ERR_BUDGET = "time budget exhausted"
 ERR_NO_SNAPSHOT_DIR = "snapshot directory not available"
+ERR_COVERAGE_UNKNOWN = "scan coverage unknown"
+# Lines beyond start that a finding on a binary-flagged (unread) file may claim.
+_BINARY_MAX_SPAN = 200
 # Replaces, in other tools' snippets, every line on which a secret tool found a secret.
 SECRET_LINE_MARKER = "***REDACTED (secret detected on this line)***"
 
@@ -84,6 +90,10 @@ class _Outcome:
     error: str | None = None
     findings: list[_Stored] = field(default_factory=list)
     findings_total: int = 0
+    # ok runs only: files the tool did not fully scan (None = unknown) and findings
+    # dropped because their snapshot file could not be read.
+    scan_gaps: int | None = 0
+    unreadable: int = 0
 
 
 def _unavailable_error(image: str) -> str:
@@ -130,20 +140,37 @@ def _fingerprint(tool: str, rule_id: str, path: str, start: int, snippet: str) -
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-class _Files:
-    """Reads snapshot files for validation, with a small cache; None when unusable."""
+MISSING = "missing"
+BINARY = "binary"
+UNREADABLE = "unreadable"
 
-    def __init__(self, store: SnapshotStore, snapshot_id, text_paths: set[str]) -> None:
+
+class _Files:
+    """Snapshot files for validation, with a small read cache.
+
+    ``get`` returns file bytes, or ``MISSING`` (not a snapshot file), ``BINARY`` (flagged
+    binary: never read) or ``UNREADABLE`` (the store could not read it).
+    """
+
+    def __init__(
+        self, store: SnapshotStore, snapshot_id, text_paths: set[str], binary_paths: set[str]
+    ) -> None:
         self._store = store
         self._snapshot_id = snapshot_id
         self._text_paths = text_paths
+        self._binary_paths = binary_paths
         self._cache: dict[str, bytes | None] = {}
 
-    def get(self, path: object) -> bytes | None:
-        if not isinstance(path, str) or path not in self._text_paths:
-            return None
+    def get(self, path: object) -> bytes | str:
+        if not isinstance(path, str):
+            return MISSING
+        if path in self._binary_paths:
+            return BINARY
+        if path not in self._text_paths:
+            return MISSING
         if path in self._cache:
-            return self._cache[path]
+            cached = self._cache[path]
+            return UNREADABLE if cached is None else cached
         try:
             data = self._store.get(self._snapshot_id, path)
         except (OSError, ValueError):
@@ -151,23 +178,35 @@ class _Files:
         if len(self._cache) >= _FILE_CACHE:
             self._cache.clear()
         self._cache[path] = data
-        return data
+        return UNREADABLE if data is None else data
 
 
 def _is_secret(tool: str, raw: ToolFinding) -> bool:
     return tool in SECRET_TOOLS or raw.tool in SECRET_TOOLS
 
 
-def _validate(raw: ToolFinding, files: _Files) -> tuple[bytes, int, int] | None:
-    """(file data, start, end) for a finding on a real line of a text file, else None."""
+def _int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate(raw: ToolFinding, files: _Files) -> tuple[bytes | None, int, int] | str:
+    """(file data or None for a binary-flagged file, start, end), else why it is dropped:
+    ``UNREADABLE`` (counted) or ``MISSING`` (bad path or lines; not counted)."""
     if not isinstance(raw.path, str) or len(raw.path) > _PATH_MAX:
-        return None
+        return MISSING
     data = files.get(raw.path)
-    if data is None:
-        return None
+    if data == UNREADABLE:
+        return UNREADABLE
+    if data == MISSING:
+        return MISSING
+    if data == BINARY:
+        start, end = raw.start_line, raw.end_line
+        if not (_int(start) and _int(end)) or start < 1 or end < start:
+            return MISSING
+        return None, start, min(end, start + _BINARY_MAX_SPAN)
     lines = clamp_lines(raw.start_line, raw.end_line, _line_count(data))
     if lines is None:
-        return None
+        return MISSING
     return data, lines[0], lines[1]
 
 
@@ -177,10 +216,10 @@ def _normalize(
     files: _Files,
     ranges: dict[str, list[tuple[int, int]]],
     secret_lines: SecretLines,
-) -> _Stored | None:
+) -> _Stored | str:
     valid = _validate(raw, files)
-    if valid is None:
-        return None
+    if isinstance(valid, str):
+        return valid
     data, start, end = valid
 
     snippet = raw.snippet if isinstance(raw.snippet, str) else ""
@@ -188,7 +227,8 @@ def _normalize(
         # Keep the adapter's redacted snippet exactly: re-slicing would restore the secret.
         snippet = bounded(snippet, _SNIPPET_MAX)
     else:
-        if not snippet:
+        if not snippet and data is not None:
+            # Never for a binary-flagged file (data None): it is not read at all.
             snippet = line_slice(data, start, end, _SNIPPET_MAX)
         # Redact before truncating and fingerprinting: a secret line never reaches storage.
         snippet = bounded(_redact_lines(snippet, start, secret_lines.get(raw.path, set())),
@@ -222,12 +262,16 @@ def _collect(
     ranges: dict[str, list[tuple[int, int]]],
     secret_lines: SecretLines,
     cap: int,
-) -> tuple[list[_Stored], int]:
-    """Validated, deduplicated findings sorted for the cap; (kept, total before cap)."""
+) -> tuple[list[_Stored], int, int]:
+    """Validated, deduplicated findings sorted for the cap; (kept, total before cap,
+    findings dropped because their file was unreadable)."""
     seen: dict[str, _Stored] = {}
+    unreadable = 0
     for raw in parsed:
         stored = _normalize(tool, raw, files, ranges, secret_lines)
-        if stored is not None and stored.fingerprint not in seen:
+        if stored == UNREADABLE:
+            unreadable += 1
+        elif isinstance(stored, _Stored) and stored.fingerprint not in seen:
             seen[stored.fingerprint] = stored
     ordered = sorted(
         seen.values(),
@@ -241,7 +285,7 @@ def _collect(
             s.fingerprint,
         ),
     )
-    return ordered[: max(cap, 0)], len(ordered)
+    return ordered[: max(cap, 0)], len(ordered), unreadable
 
 
 def _select_adapters(settings: Settings) -> list[ToolAdapter]:
@@ -290,7 +334,28 @@ def _run_one(
     except Exception as exc:  # hostile output can break a parser in any way
         log.warning("tools: %s output unparseable (%s)", tool, type(exc).__name__)
         return failed("failed", ERR_UNPARSEABLE)
-    return _Outcome(tool, "ok", duration), parsed
+    outcome = _Outcome(tool, "ok", duration)
+    hook = getattr(adapter, "scan_gaps", None)
+    if hook is not None:
+        try:
+            gaps = hook(result.stdout)
+        except Exception as exc:  # the findings stand; only coverage is unknown
+            log.warning("tools: %s scan coverage unreadable (%s)", tool, type(exc).__name__)
+            gaps = None
+        outcome.scan_gaps = gaps if _int(gaps) and gaps >= 0 else None
+    return outcome, parsed
+
+
+def _ok_error(outcome: _Outcome) -> str | None:
+    """Fixed-string coverage notes for an ok run (counts only), or None."""
+    parts: list[str] = []
+    if outcome.scan_gaps is None:
+        parts.append(ERR_COVERAGE_UNKNOWN)
+    elif outcome.scan_gaps:
+        parts.append(f"{outcome.scan_gaps} file(s) not fully scanned")
+    if outcome.unreadable:
+        parts.append(f"{outcome.unreadable} finding(s) dropped (file unreadable)")
+    return bounded("; ".join(parts), _ERROR_MAX) or None
 
 
 def _host_has_file(src_dir: Path, rel: str) -> bool:
@@ -339,6 +404,7 @@ def run_tools(
     for path in sorted(path for path, _ in snapshot_files):
         paths_by_key.setdefault(path_key(path), []).append(path)
     text_paths = {path for path, is_binary in snapshot_files if not is_binary}
+    binary_paths = {path for path, is_binary in snapshot_files if is_binary}
     ranges: dict[str, list[tuple[int, int]]] = {}
     for path, changed in session.execute(
         select(PullRequestFile.path, PullRequestFile.changed_ranges).where(
@@ -346,19 +412,19 @@ def run_tools(
         )
     ):
         ranges[path] = _ranges(changed)
-    files = _Files(store, snapshot_id, text_paths)
+    files = _Files(store, snapshot_id, text_paths, binary_paths)
 
-    # Lines holding a secret: from stored secret-tool rows of tools not re-run now, plus
-    # (below) this run's secret findings. Other tools' snippets never show those lines.
+    # Lines holding a secret: every stored secret-tool row of this revision (loaded before
+    # the delete, even for a secret tool being re-run, so a re-run that fails keeps the
+    # redaction), plus (below) this run's secret findings. Other tools' snippets never
+    # show those lines.
     secret_lines: SecretLines = {}
-    kept_secret_tools = sorted(SECRET_TOOLS - set(names))
-    if kept_secret_tools:
-        for path, start, end in session.execute(
-            select(Finding.path, Finding.start_line, Finding.end_line).where(
-                Finding.revision_id == revision.id, Finding.tool.in_(kept_secret_tools)
-            )
-        ):
-            _add_lines(secret_lines, path, start, max(end, start))
+    for path, start, end in session.execute(
+        select(Finding.path, Finding.start_line, Finding.end_line).where(
+            Finding.revision_id == revision.id, Finding.tool.in_(sorted(SECRET_TOOLS))
+        )
+    ):
+        _add_lines(secret_lines, path, start, max(end, start))
 
     src_dir: Path | None
     try:
@@ -405,16 +471,19 @@ def run_tools(
     # Every validated secret finding counts, including ones the cap or dedupe drops later.
     for outcome, parsed in runs:
         for raw in parsed or ():
-            if _is_secret(outcome.tool, raw) and (valid := _validate(raw, files)) is not None:
-                _add_lines(secret_lines, raw.path, valid[1], valid[2])
+            if _is_secret(outcome.tool, raw):
+                valid = _validate(raw, files)
+                if not isinstance(valid, str):
+                    _add_lines(secret_lines, raw.path, valid[1], valid[2])
 
     outcomes: list[_Outcome] = []
     for outcome, parsed in runs:
         if parsed is not None:
-            outcome.findings, outcome.findings_total = _collect(
+            outcome.findings, outcome.findings_total, outcome.unreadable = _collect(
                 outcome.tool, parsed, files, ranges, secret_lines,
                 settings.max_findings_per_tool,
             )
+            outcome.error = _ok_error(outcome)
         outcomes.append(outcome)
         # Counts and fixed strings only: no repository text, no stderr, no token.
         log.info(

@@ -262,17 +262,68 @@ def test_invalid_paths_and_lines_dropped_or_clamped(session, store, ctx):
     ])
     go(session, store, rev, [adapter])
     rows = findings(session, rev)
-    assert [(r.rule_id, r.start_line, r.end_line) for r in rows] == [("g", 9, 10), ("h", 10, 10)]
-    assert rows[0].snippet == "line 9\nline 10"
+    # bin.dat is a binary-flagged snapshot file: kept without a snapshot slice (final review I2).
+    assert [(r.rule_id, r.start_line, r.end_line) for r in rows] == [
+        ("g", 9, 10), ("h", 10, 10), ("f", 1, 1),
+    ]
+    assert rows[0].snippet == "line 9\nline 10" and rows[2].snippet == ""
     tr = tool_runs(session, rev)["fake"]
-    assert (tr.findings_total, tr.findings_stored) == (2, 2)
+    assert (tr.findings_total, tr.findings_stored, tr.error) == (3, 3, None)
 
 
-def test_binary_file_finding_dropped(session, store, ctx):
+def test_binary_flagged_file_finding_kept_with_adapter_snippet(session, store, ctx):
+    # Deliberate change (final review I2): one NUL byte flags a file as binary, so dropping
+    # its findings let an author hide them. They are kept, with the adapter's snippet only.
     rev = make_rev(session, store, ctx)
-    go(session, store, rev, [FakeAdapter(findings=[f("bin.dat", 1, snippet="x")])])
-    assert findings(session, rev) == []
-    assert tool_runs(session, rev)["fake"].status == "ok"
+    adapter = FakeAdapter(findings=[
+        f("bin.dat", 1, snippet="x", rule="own"),
+        f("bin.dat", 1, rule="empty"),
+        f("bin.dat", 5, 900, rule="long"),
+        f("bin.dat", 0, rule="zero"),
+        f("bin.dat", 4, 3, rule="reversed"),
+    ])
+    go(session, store, rev, [adapter])
+    rows = {r.rule_id: r for r in findings(session, rev)}
+    assert set(rows) == {"own", "empty", "long"}
+    assert rows["own"].snippet == "x" and rows["empty"].snippet == ""
+    assert (rows["long"].start_line, rows["long"].end_line) == (5, 205)
+    tr = tool_runs(session, rev)["fake"]
+    assert (tr.status, tr.error, tr.findings_total) == ("ok", None, 3)
+
+
+def test_binary_flagged_file_never_read_from_store(session, store, ctx):
+    rev = make_rev(session, store, ctx)
+    reads = []
+
+    class Spy:
+        def path_for(self, sid):
+            return store.path_for(sid)
+
+        def get(self, sid, path):
+            reads.append(path)
+            return store.get(sid, path)
+
+    go(session, Spy(), rev, [FakeAdapter(findings=[f("bin.dat", 1)])])
+    assert reads == [] and len(findings(session, rev)) == 1
+
+
+def test_gitleaks_finding_on_binary_flagged_file_kept_redacted(session, store, ctx):
+    data = b"\x00" + CREDS
+    rev = make_rev(session, store, ctx, files={"creds.env": data})
+    leak = FakeAdapter("gitleaks", [
+        f("creds.env", 1, tool="gitleaks", rule="aws", snippet='aws_key = "***REDACTED***"'),
+    ], image="img/gitleaks")
+    sem = FakeAdapter("semgrep", [
+        f("creds.env", 1, tool="semgrep", rule="own", snippet=f'aws_key = "{SECRET}"'),
+        f("creds.env", 2, tool="semgrep", rule="empty"),
+    ], image="img/semgrep")
+    go(session, store, rev, [sem, leak])
+    rows = {r.rule_id: r for r in findings(session, rev)}
+    assert rows["aws"].snippet == 'aws_key = "***REDACTED***"'
+    assert rows["own"].snippet == MARK and rows["empty"].snippet == ""
+    for row in [*rows.values(), *tool_runs(session, rev).values()]:
+        for value in columns(row):
+            assert SECRET not in str(value)
 
 
 def test_unreadable_file_is_skipped(session, store, ctx):
@@ -285,9 +336,13 @@ def test_unreadable_file_is_skipped(session, store, ctx):
         def get(self, sid, path):
             raise FileNotFoundError(path)
 
-    go(session, Broken(), rev, [FakeAdapter(findings=[f(start=1)])])
+    adapter = FakeAdapter(findings=[f(start=1), f(start=2), f("missing.py", 1)])
+    go(session, Broken(), rev, [adapter])
     assert findings(session, rev) == []
-    assert tool_runs(session, rev)["fake"].findings_total == 0
+    tr = tool_runs(session, rev)["fake"]
+    assert (tr.status, tr.findings_total) == ("ok", 0)
+    # Unreadable snapshot files are counted (not-in-snapshot paths are not).
+    assert tr.error == "2 finding(s) dropped (file unreadable)"
 
 
 def test_duplicates_collapse(session, store, ctx):
@@ -866,8 +921,8 @@ def test_overlong_path_dropped_not_truncated():
         def get(self, path):
             return APP
 
-    assert runner._normalize("fake", f(long_path, 1), AnyFiles(), {}, {}) is None
-    assert runner._normalize("fake", f("x.py", 1), AnyFiles(), {}, {}) is not None
+    assert runner._normalize("fake", f(long_path, 1), AnyFiles(), {}, {}) == runner.MISSING
+    assert runner._normalize("fake", f("x.py", 1), AnyFiles(), {}, {}).__class__ is runner._Stored
 
 
 def test_adapter_with_none_env_and_mask_paths(session, store, ctx):
@@ -877,3 +932,98 @@ def test_adapter_with_none_env_and_mask_paths(session, store, ctx):
     adapter.mask_paths = None
     run = go(session, store, rev, [adapter])
     assert run.specs[0].env == {} and run.specs[0].mask_files == []
+
+
+# --- final review: scan gaps, unreadable counts, failed secret re-run --------------------
+
+
+class GapAdapter(FakeAdapter):
+    def __init__(self, *a, gaps=0, gaps_error=None, **kw):
+        super().__init__(*a, **kw)
+        self._gaps = gaps
+        self._gaps_error = gaps_error
+        self.gap_calls = []
+
+    def scan_gaps(self, stdout):
+        self.gap_calls.append(stdout)
+        if self._gaps_error is not None:
+            raise self._gaps_error
+        return self._gaps
+
+
+def test_scan_gaps_recorded_on_ok_run(session, store, ctx):
+    rev = make_rev(session, store, ctx)
+    adapter = GapAdapter(findings=[f(start=1)], gaps=3)
+    go(session, store, rev, [adapter])
+    tr = tool_runs(session, rev)["fake"]
+    assert (tr.status, tr.error, tr.findings_stored) == ("ok", "3 file(s) not fully scanned", 1)
+    assert adapter.gap_calls == [b"[]"]
+
+
+def test_zero_scan_gaps_leave_error_empty(session, store, ctx):
+    rev = make_rev(session, store, ctx)
+    go(session, store, rev, [GapAdapter(gaps=0)])
+    assert tool_runs(session, rev)["fake"].error is None
+
+
+@pytest.mark.parametrize("bad", [ValueError(SECRET), KeyError("k"), -1, True, "3"])
+def test_scan_gaps_failure_or_junk_is_visible(session, store, ctx, bad):
+    rev = make_rev(session, store, ctx)
+    if isinstance(bad, BaseException):
+        adapter = GapAdapter(findings=[f(start=1)], gaps_error=bad)
+    else:
+        adapter = GapAdapter(findings=[f(start=1)], gaps=bad)
+    go(session, store, rev, [adapter])
+    tr = tool_runs(session, rev)["fake"]
+    assert (tr.status, tr.error, tr.findings_stored) == ("ok", "scan coverage unknown", 1)
+
+
+def test_scan_gaps_not_consulted_on_failed_run(session, store, ctx):
+    rev = make_rev(session, store, ctx)
+    adapter = GapAdapter(gaps=3)
+    go(session, store, rev, [adapter], run=FakeRun(default=ContainerResult("ok", 2, b"", 1)))
+    assert adapter.gap_calls == []
+    assert tool_runs(session, rev)["fake"].error == "tool exited with code 2"
+
+
+def test_scan_gaps_and_unreadable_combined(session, store, ctx):
+    rev = make_rev(session, store, ctx)
+
+    class Broken:
+        def path_for(self, sid):
+            return store.path_for(sid)
+
+        def get(self, sid, path):
+            raise PermissionError(path)
+
+    go(session, Broken(), rev, [GapAdapter(findings=[f(start=1)], gaps=2)])
+    assert tool_runs(session, rev)["fake"].error == (
+        "2 file(s) not fully scanned; 1 finding(s) dropped (file unreadable)"
+    )
+
+
+def test_real_semgrep_errors_surface_as_scan_gaps(session, store, ctx):
+    rev = make_rev(session, store, ctx)
+    out = json.dumps({
+        "results": [], "paths": {"scanned": ["/src/app.py"]},
+        "errors": [{"code": 3, "level": "warn", "type": ["PartialParsing"],
+                    "message": f"Syntax error: {SECRET}", "path": "/src/app.py"}],
+    }).encode()
+    run = FakeRun(default=ContainerResult("ok", 0, out, 4))
+    go(session, store, rev, [semgrep.ADAPTER], run=run)
+    tr = tool_runs(session, rev)["semgrep"]
+    assert (tr.status, tr.error) == ("ok", "1 file(s) not fully scanned")
+    assert SECRET not in str(columns(tr))
+
+
+def test_failed_gitleaks_rerun_keeps_stored_secret_lines(session, store, ctx):
+    rev = make_rev(session, store, ctx, files={"creds.py": CREDS})
+    go(session, store, rev, [leak_adapter(1)])
+    run = FakeRun({"img/gitleaks": ContainerResult("timeout", None, b"", 5)})
+    sem = FakeAdapter("semgrep", [f("creds.py", 1, tool="semgrep")], image="img/semgrep")
+    go(session, store, rev, [leak_adapter(1), sem], run=run)
+    assert tool_runs(session, rev)["gitleaks"].status == "timeout"
+    assert [r.snippet for r in findings(session, rev, "semgrep")] == [MARK]
+    for row in findings(session, rev):
+        for value in columns(row):
+            assert SECRET not in str(value)

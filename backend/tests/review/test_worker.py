@@ -528,6 +528,32 @@ def test_preflight_ok_never_logs_token(caplog):
     assert TOKEN not in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("budget", "timeout"), [(700, 100), (600, 200), (1000, 180)],
+)
+def test_preflight_refuses_tool_times_beyond_job_lease(budget, timeout, caplog):
+    settings = Settings(
+        github_token=TOKEN, tools_total_budget_seconds=budget, tool_timeout_seconds=timeout,
+    )
+    with caplog.at_level(logging.ERROR, logger="app.worker"):
+        assert _preflight(settings) == 2
+    assert len(caplog.records) == 1
+    assert "TOOLS_TOTAL_BUDGET_SECONDS" in caplog.text and "900" in caplog.text
+    assert TOKEN not in caplog.text
+
+
+def test_preflight_allows_tool_times_just_inside_lease():
+    assert _preflight(Settings(
+        github_token=TOKEN, tools_total_budget_seconds=699, tool_timeout_seconds=100,
+    )) == 0
+
+
+def test_preflight_ignores_tool_times_when_tools_disabled():
+    assert _preflight(Settings(
+        github_token=TOKEN, tools_enabled=[], tools_total_budget_seconds=5000,
+    )) == 0
+
+
 # ---- poll back-off after failure ----
 
 def set_max_attempts(sf, n):

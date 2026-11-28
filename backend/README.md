@@ -292,8 +292,9 @@ that tag. Other settings: `TOOLS_ENABLED` (JSON list, default
 `TOOLS_TOTAL_BUDGET_SECONDS` (600; no new tool starts after that), `TOOL_MEMORY` (`1g`),
 `TOOL_CPUS` (`1.0`), `TOOL_PIDS_LIMIT` (256), `TOOL_MAX_OUTPUT_BYTES` (20 MB),
 `MAX_FINDINGS_PER_TOOL` (500), `DOCKER_BIN` (`docker`) and `RULES_DIR` (`rules`, relative to
-`backend/`). Keep `TOOLS_TOTAL_BUDGET_SECONDS + TOOL_TIMEOUT_SECONDS + 100` below the 900 s
-job lease, or a slow run can be claimed a second time.
+`backend/`). `TOOLS_TOTAL_BUDGET_SECONDS + TOOL_TIMEOUT_SECONDS` plus about 100 s of
+container teardown must stay below the 900 s job lease, or a slow run can be claimed a
+second time. The worker refuses to start otherwise (unless `TOOLS_ENABLED` is `[]`).
 
 **Sandbox.** The code under review is untrusted, so each container runs with
 `--network none`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`,
@@ -317,8 +318,8 @@ Recheck these flags whenever you bump an image version (a renamed flag would fai
 or silently re-enable a repository setting). `--x-ignore-semgrepignore-files` is
 experimental and the most likely to change.
 
-- semgrep: `--x-ignore-semgrepignore-files`, `--disable-nosem`
-- ruff: `--isolated`, `--ignore-noqa`, `--no-respect-gitignore`
+- semgrep: `--x-ignore-semgrepignore-files`, `--disable-nosem`, `--no-git-ignore`
+- ruff: `--isolated`, `--ignore-noqa`, `--no-respect-gitignore`, `--force-exclude`
 - gitleaks: `--ignore-gitleaks-allow`, `--gitleaks-ignore-path`
 
 **Secrets.** gitleaks runs with `--redact`, and its snippets are stored redacted
@@ -332,7 +333,9 @@ hidden there is missed.
 **`in_diff`.** A finding is `in_diff: true` when its lines overlap the head-side lines that
 the pull request changed (a file without a patch counts as changed throughout). The others
 are in unchanged code. Both kinds are stored; the API shows only in-diff findings by default.
-Findings are kept only for text files in the snapshot and on lines that exist. Ruff findings
+Findings are kept only for files in the snapshot and on lines that exist. A file flagged
+binary (a NUL byte in its first 8 KB) is never read back: its findings keep the tool's own
+snippet (often empty) and are not re-sliced or checked against its line count. Ruff findings
 in notebooks (`.ipynb`) are dropped, because their lines do not map to the file.
 
 **Failures** never fail the job. Each tool gets one `tool_runs` row whose `status` is
@@ -340,8 +343,11 @@ in notebooks (`.ipynb`) are dropped, because their lines do not map to the file.
 example, when Docker is not running or an image is missing:
 `"docker or the tool image is not available: run docker pull zricethezav/gitleaks:v8.21.2"`.
 Other errors include `tool timed out`, `tool exited with code 2`, `unparseable tool output`
-and `time budget exhausted`. Only unexpected errors (for example a database error) fail the
-job, which is then retried.
+and `time budget exhausted`. An `ok` run can still carry an `error` describing a partial
+scan, with counts only: `"3 file(s) not fully scanned"` (semgrep could not parse a file or
+hit its per-file timeout or memory limit), `"scan coverage unknown"`, or `"2 finding(s)
+dropped (file unreadable)"`, joined with `; ` when several apply. Only unexpected errors
+(for example a database error) fail the job, which is then retried.
 
 | Method | Path | Notes |
 | --- | --- | --- |
@@ -349,9 +355,11 @@ job, which is then retried.
 | GET | `/revisions/{id}/tool-runs` | one row per tool, by tool name |
 
 Both answer 404 `revision not found` for an unknown revision. They return empty lists while
-the tools have not run yet. Findings are ordered in-diff first, then by severity (`critical`,
-`high`, `medium`, `low`, `info`), path and line. `total` counts every finding that matches
-the filters. An unknown `severity` or `tool` gives 422.
+the tools have not run yet. An empty `/findings` page does **not** mean the code is clean:
+read `/tool-runs` with it, where tools that failed, were unavailable, timed out, never ran
+or scanned only partly show up. Findings are ordered in-diff first, then by severity
+(`critical`, `high`, `medium`, `low`, `info`), path and line. `total` counts every finding
+that matches the filters. An unknown `severity` or `tool` gives 422.
 
 ```json
 {
@@ -411,6 +419,20 @@ exist. Update its expectations when you add a rule.
 - Tools run only when a revision is ingested. Re-running them needs a new revision.
 - While the containers run, the job keeps a read-only database transaction open (no row
   locks) for up to about 15 minutes.
+- semgrep skips files over 1 MB (`--max-target-bytes 1000000`). semgrep 1.99 does not report
+  those skips, so they do not appear in the `tool_runs` count. Files it reports as not fully
+  scanned (parse errors, per-file timeout, memory) are counted in `tool_runs.error`.
+- `node_modules/`, `vendor/`, `dist/` and `build/` are excluded by all three tools, and
+  `*.min.js` by semgrep and gitleaks, `.git` by semgrep and ruff. Ruff's own default
+  excludes also apply (`.venv`, `venv`, `site-packages`, `.tox`, `_build`, `buck-out`,
+  `.git` and similar), so code placed there is not checked by ruff.
+- Findings in binary-flagged files are kept without a snippet from the snapshot (see
+  `in_diff` above).
+- Files beyond GitHub's changed-files cap for a pull request have no changed lines recorded,
+  so their findings get `in_diff: false` and the default filter hides them.
+- On a Linux host the containers run as uid 65534. If the snapshot store is not
+  world-readable (for example a `umask` of `077`), the tools cannot read the files and report
+  them as clean. Keep `SNAPSHOT_DIR` and its files world-readable on such hosts.
 
 ## Known limits
 

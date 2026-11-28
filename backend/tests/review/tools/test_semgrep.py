@@ -348,19 +348,73 @@ def test_non_object_results_skipped():
 # --- parse: errors[] / empty / invalid --------------------------------------------------
 
 
-def test_errors_are_ignored():
-    errors = [{
-        "code": 3,
-        "level": "warn",
-        "type": ["PartialParsing", [{"path": "/src/a.py"}]],
-        "message": "Syntax error at line /src/a.py:1: SECRET-ERROR-MARKER",
-        "path": "/src/a.py",
-    }]
-    findings = _parse([_result()], errors=errors)
+def _raw(results=(), errors=(), paths=None) -> bytes:
+    data = {"version": "1.99.0", "results": list(results), "errors": list(errors),
+            "paths": {} if paths is None else paths}
+    return json.dumps(data).encode()
+
+
+_PARTIAL = {
+    "code": 3,
+    "level": "warn",
+    "type": ["PartialParsing", [{"path": "/src/a.py"}]],
+    "message": "Syntax error at line /src/a.py:1: SECRET-ERROR-MARKER",
+    "path": "/src/a.py",
+}
+
+
+def test_errors_never_stored_but_counted_as_scan_gaps():
+    # Deliberate change (final review I1): errors[] used to be ignored outright, so an
+    # unparseable or timed-out file looked like a clean scan. Its text is still never
+    # stored; only the count of affected files is reported (scan_gaps).
+    findings = _parse([_result()], errors=[_PARTIAL])
     assert len(findings) == 1
     for value in findings[0].__dict__.values():
         assert "SECRET-ERROR-MARKER" not in str(value)
-    assert _parse([], errors=errors) == []
+    assert _parse([], errors=[_PARTIAL]) == []
+    assert ADAPTER.scan_gaps(_raw([_result()], [_PARTIAL])) == 1
+
+
+def test_scan_gaps_counts_distinct_files_and_pathless_errors():
+    timeout = {"code": 2, "level": "warn", "type": ["Timeout"], "message": "x",
+               "path": "/src/b.js"}
+    same_file = {**_PARTIAL, "type": ["Timeout"]}
+    pathless = {"code": 2, "level": "error", "type": ["OutOfMemory"], "message": "oom"}
+    assert ADAPTER.scan_gaps(_raw(errors=[_PARTIAL, same_file, timeout, pathless])) == 3
+
+
+def test_scan_gaps_counts_unexpected_skips_only():
+    skipped = [
+        {"path": "/src/big.py", "reason": "exceeded_size_limit"},
+        {"path": "/src/a.py", "reason": "analysis_failed_parser_or_internal_error"},
+        {"path": "/src/node_modules/x.js", "reason": "cli_exclude_flags_match"},
+        {"path": "/src/.git/config", "reason": "always_skipped"},
+        {"path": "/src/README.md", "reason": "wrong_language"},
+        {"path": "/src/c.py", "reason": "irrelevant_rule"},
+        {"path": "/src/d.min.js", "reason": "minified"},
+        "junk",
+    ]
+    raw = _raw(errors=[_PARTIAL], paths={"scanned": [], "skipped": skipped})
+    # a.py appears in both errors[] and skipped: counted once.
+    assert ADAPTER.scan_gaps(raw) == 3
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"results": [], "errors": []}',
+        b'{"results": [], "errors": [], "paths": {"scanned": ["/src/a.py"]}}',
+        b'{"results": [], "errors": "x", "paths": {"skipped": "y"}}',
+        b'{"results": [], "paths": []}',
+    ],
+)
+def test_scan_gaps_zero_for_clean_or_odd_output(raw):
+    assert ADAPTER.scan_gaps(raw) == 0
+
+
+def test_scan_gaps_on_real_sample_is_zero():
+    raw = (Path(__file__).parent / "samples" / "semgrep.json").read_bytes()
+    assert ADAPTER.scan_gaps(raw) == 0
 
 
 def test_clean_output_is_no_findings():

@@ -49,8 +49,10 @@ MAX_BACKOFF_S = 900
 # job holds its lease (and an idle read transaction) while the containers run: at most
 # TOOLS_TOTAL_BUDGET_SECONDS until the last tool starts, plus that tool's
 # TOOL_TIMEOUT_SECONDS and the sandbox's bounded teardown (about 100 s); the defaults
-# (600 + 180 + 100) stay below this.
+# (600 + 180 + 100) stay below this. _preflight refuses to start the worker otherwise.
 JOB_LEASE_S = 900
+# The sandbox's worst-case teardown after a tool's own timeout (see sandbox._cleanup).
+_TEARDOWN_S = 100
 
 
 class _TokenNotConfigured(Exception):
@@ -77,6 +79,14 @@ def _utcnow() -> datetime:
 def _preflight(settings: Settings) -> int:
     if not (settings.github_token or "").strip():
         log.error("GITHUB_TOKEN is not set; the review worker cannot start")
+        return 2
+    worst = settings.tools_total_budget_seconds + settings.tool_timeout_seconds + _TEARDOWN_S
+    if settings.tools_enabled and worst >= JOB_LEASE_S:
+        log.error(
+            "TOOLS_TOTAL_BUDGET_SECONDS + TOOL_TIMEOUT_SECONDS + %d s teardown (%d s) must "
+            "stay below the %d s job lease; the review worker cannot start",
+            _TEARDOWN_S, worst, JOB_LEASE_S,
+        )
         return 2
     return 0
 
