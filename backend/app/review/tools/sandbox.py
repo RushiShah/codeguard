@@ -72,15 +72,17 @@ def _env_flags(env: dict[str, str]) -> list[str]:
     return flags
 
 
-def _empty_file(settings: Settings) -> Path:
-    """The zero-byte file mounted over masked paths: ``<rules_dir>/empty``.
-
-    A relative ``rules_dir`` is resolved against ``backend/``.
-    """
+def resolve_rules_dir(settings: Settings) -> Path:
+    """``settings.rules_dir``; a relative path is resolved against ``backend/``."""
     rules = Path(settings.rules_dir)
     if not rules.is_absolute():
         rules = _BACKEND_DIR / rules
-    return rules / "empty"
+    return rules
+
+
+def _empty_file(settings: Settings) -> Path:
+    """The zero-byte file mounted over masked paths: ``<rules_dir>/empty``."""
+    return resolve_rules_dir(settings) / "empty"
 
 
 def _argv(spec: ContainerSpec, settings: Settings, name: str) -> list[str]:
