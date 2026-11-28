@@ -47,7 +47,8 @@ class Settings(BaseSettings):
     ai_model: str = "claude-opus-5-5"
     ai_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
     anthropic_api_key: str | None = None
-    ai_max_output_tokens: int = 8000
+    # Shared by adaptive thinking (always on for claude-opus-5-5) and the reply text.
+    ai_max_output_tokens: int = 16000
     ai_timeout_seconds: int = 300
     ai_max_retries: int = 1
     ai_max_input_chars: int = 120_000

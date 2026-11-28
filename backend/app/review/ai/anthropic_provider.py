@@ -17,6 +17,7 @@ from app.review.ai.types import (
     LLMError,
     LLMRateLimited,
     LLMRefused,
+    LLMRejected,
     LLMRequest,
     LLMResponse,
     LLMTruncated,
@@ -75,8 +76,12 @@ class AnthropicProvider:
             failure = LLMAuthError()
         except anthropic.RateLimitError:
             failure = LLMRateLimited()
+        except (anthropic.BadRequestError, anthropic.NotFoundError,
+                anthropic.UnprocessableEntityError):
+            # 400/404/422: the request's shape was refused (beta flag, schema, model).
+            failure = LLMRejected()
         except anthropic.AnthropicError:
-            # Connection/timeout, 5xx/overloaded, and any other status (400/404/422/...).
+            # Connection/timeout, 5xx/overloaded, and any other status (402/409/413/...).
             failure = LLMUnavailable()
         if failure is not None:
             raise failure

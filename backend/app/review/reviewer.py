@@ -12,8 +12,8 @@
    here: an ``LLMError`` is recorded by its category only (``failed``, or ``unavailable``
    for ``LLMNotConfigured``); any other exception propagates (job retry) with nothing
    written.
-4. ``validate_ai_output`` (a ``ValueError`` is ``failed``/``bad_output``), then a simple
-   AI-vs-AI dedupe.
+4. ``validate_ai_output`` (a ``ValueError`` is ``failed``/``bad_output``; it drops AI-vs-AI
+   duplicates before its findings cap), then the raw-path mapping.
 5. One savepoint: the usage row, the revision's previous AI findings deleted and triage
    reset, new AI findings and triage written, the ``Review`` row replaced. Tool findings
    are never modified except ``triage``/``triage_note``.
@@ -290,9 +290,11 @@ def _run_ai(
     except ValueError:
         return _Ai("failed", "bad_output", stats=stats, **base)
 
+    # validate_ai_output already drops AI-vs-AI duplicates before its cap; this pass maps
+    # shown paths to raw ones and catches anything left (counted together).
     kept, dup = _dedupe(review.findings, raw_by_shown)
     stats.update(review.stats)
-    stats["dropped_duplicate_ai"] = dup
+    stats["dropped_duplicate_ai"] = review.stats.get("dropped_duplicate_ai", 0) + dup
     # Model text is redacted for well-known token formats and stripped of the boundary
     # before it is stored (defence in depth: the model never saw a raw secret).
     out = _Sanitizer(ctx.boundary)
@@ -439,8 +441,9 @@ def review_revision(
     except BaseException:
         try:
             nested.rollback()
-        except Exception:
-            log.warning("review cleanup: rollback failed", exc_info=True)
+        except Exception as exc:
+            # Type name only: a DB error's text and traceback can hold bound parameters.
+            log.warning("review cleanup: rollback failed (%s)", type(exc).__name__)
         raise
 
     # Ids, enums and counts only: never the prompt, the reply, a key or error text.

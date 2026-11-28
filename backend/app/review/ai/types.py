@@ -60,9 +60,16 @@ class LLMRateLimited(LLMError):
 
 
 class LLMUnavailable(LLMError):
-    """Network, timeout, 5xx/overloaded, or the API rejected the request."""
+    """Network, timeout, 5xx/overloaded, or another non-shape API status (402/409/413/...)."""
 
     category = "unavailable"
+
+
+class LLMRejected(LLMError):
+    """The API rejected the request's shape (400/404/422: e.g. a beta flag, the output
+    schema or the model name), as opposed to an outage."""
+
+    category = "rejected"
 
 
 class LLMRefused(LLMError):

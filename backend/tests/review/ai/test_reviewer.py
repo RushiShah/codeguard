@@ -33,6 +33,7 @@ from app.review.ai.types import (
     LLMNotConfigured,
     LLMRateLimited,
     LLMRefused,
+    LLMRejected,
     LLMResponse,
     LLMTruncated,
     LLMUnavailable,
@@ -497,6 +498,7 @@ def test_factory_not_configured_is_unavailable(session, store):
     (LLMAuthError, "failed"),
     (LLMRateLimited, "failed"),
     (LLMUnavailable, "failed"),
+    (LLMRejected, "failed"),
     (LLMRefused, "failed"),
     (LLMTruncated, "failed"),
     (LLMBadOutput, "failed"),
@@ -835,3 +837,49 @@ def test_one_info_log_line_without_prompt_or_response(session, store, caplog):
     assert str(rev.id) in m and "ai_status=done" in m and "request_changes" in m
     assert "1200" in m and "300" in m
     assert "UNIQUE-SUMMARY-TEXT" not in m and "os.system" not in m
+
+
+def test_ai_dedupe_runs_before_the_cap(session, store):
+    rev = make_world(session, store)
+    fake = FakeProvider(response(findings=[
+        ai(start=10, end=10, title="Division by zero"),
+        ai(start=10, end=10, title="division BY zero"),  # duplicate of the first
+        ai(start=14, end=14, evidence="data = open(path).read()", title="File never closed"),
+    ]))
+    go(session, store, rev, fake, ai_max_ai_findings=2)
+    r = only_review(session, rev)
+    rows = findings(session, rev, "ai_suspected")
+    assert [(f.start_line, f.title) for f in rows] == [
+        (10, "Division by zero"), (14, "File never closed"),
+    ]
+    assert r.stats["dropped_duplicate_ai"] == 1 and r.stats["dropped_over_cap"] == 0
+
+
+def test_rollback_failure_logs_only_the_exception_type(session, store, monkeypatch, caplog):
+    rev = make_world(session, store)
+    fake = FakeProvider(response(findings=[ai()]))
+
+    class BrokenNested:
+        def commit(self):
+            raise AssertionError("not reached")
+
+        def rollback(self):
+            raise sa.exc.OperationalError(
+                "UPDATE findings SET triage_note=%(p)s", {"p": "AI-TEXT-PARAM"},
+                Exception("AI-TEXT-ORIG"),
+            )
+
+    def boom(*a, **kw):
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(session, "begin_nested", lambda: BrokenNested())
+    monkeypatch.setattr(reviewer_mod, "compute_recommendation", boom)
+    with caplog.at_level(logging.DEBUG, logger="app.review.reviewer"):
+        with pytest.raises(RuntimeError, match="stop"):
+            go(session, store, rev, fake)
+    recs = [r for r in caplog.records if r.name == "app.review.reviewer"]
+    assert len(recs) == 1
+    (rec,) = recs
+    assert rec.exc_info is None and rec.exc_text is None
+    assert "OperationalError" in rec.getMessage()
+    assert "AI-TEXT" not in rec.getMessage()

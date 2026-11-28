@@ -4,7 +4,8 @@
 each bad triage entry or finding is skipped and counted in ``AiReview.stats`` instead.
 A finding survives only when its path is a file whose patch the model saw, its lines are
 valid and overlap the file's changed ranges, its ``evidence`` quote appears in the head
-snapshot near those lines, and no tool finding already covers the same lines.
+snapshot near those lines, and no tool finding already covers the same lines. A finding
+that repeats an earlier (higher-ranked) one is dropped before the ``ai_max_ai_findings`` cap.
 """
 
 import re
@@ -39,6 +40,7 @@ STAT_KEYS = (
     "dropped_evidence_missing",
     "dropped_file_unavailable",
     "dropped_duplicate_of_tool",
+    "dropped_duplicate_ai",
     "dropped_over_cap",
     "dropped_bad_entry",
     "triage_ignored",
@@ -46,6 +48,8 @@ STAT_KEYS = (
 
 _TEXT_FIELDS = ("path", "title", "description", "why", "evidence")
 _WS = re.compile(r"\s+")
+# The head line number the context puts before each patch line ("  12 +code").
+_LINE_NUMBER = re.compile("^ {0,12}[0-9]{1,9} ", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -112,10 +116,31 @@ def _evidence_found(evidence: str, lines: list[str], start: int, end: int) -> bo
     window = _norm("\n".join(lines[lo - 1:hi]))
     if not window:
         return False
-    for candidate in (_norm(evidence), _norm(_unprefixed(evidence))):
+    unnumbered = _unprefixed(_LINE_NUMBER.sub("", evidence))
+    for candidate in (_norm(evidence), _norm(_unprefixed(evidence)), _norm(unnumbered)):
         if len(candidate) >= EVIDENCE_MIN and candidate in window:
             return True
     return False
+
+
+def _dedupe(findings: list[AiFinding], stats: dict[str, int]) -> list[AiFinding]:
+    """Drop a finding that repeats an earlier one: same path and start line and evidence,
+    or same path, overlapping lines and the same normalised title. The first one wins."""
+    kept: list[AiFinding] = []
+    seen: set[tuple[str, int, str]] = set()
+    for f in findings:
+        key = (f.path, f.start_line, f.evidence)
+        title = _norm(f.title).casefold()
+        if key in seen or any(
+            k.path == f.path and _norm(k.title).casefold() == title
+            and f.start_line <= k.end_line and k.start_line <= f.end_line
+            for k in kept
+        ):
+            stats["dropped_duplicate_ai"] += 1
+            continue
+        seen.add(key)
+        kept.append(f)
+    return kept
 
 
 def _parse_finding(raw: object) -> dict | None:
@@ -219,6 +244,7 @@ def validate_ai_output(
         kept.append(AiFinding(**f))
 
     kept.sort(key=lambda x: (_SEVERITY_RANK[x.severity], x.start_line))  # stable
+    kept = _dedupe(kept, stats)
     cap = max(0, int(settings.ai_max_ai_findings))
     stats["dropped_over_cap"] = max(0, len(kept) - cap)
 

@@ -442,7 +442,8 @@ analysis row or a `tool_runs` row for an enabled tool (`TOOLS_ENABLED`, by name)
 the job re-queues itself every 30 s, up to `REVIEW_WAIT_SECONDS` (900) after ingest. After
 that it reviews anyway and marks the review `inputs_incomplete`. The job then:
 
-1. computes the **recommendation** from the evidence (rules below; no AI involved), and
+1. computes the **recommendation** from the evidence (fixed rules below, never from the AI's
+   prose), and
 2. when the project allows it, makes **one** AI call to Claude through Anthropic's API that
    summarises the change, triages the in-diff tool findings, suggests extra "AI-suspected"
    findings and drafts a change request.
@@ -454,12 +455,16 @@ deterministic recommendation. The job uses no GitHub API, and nothing is posted 
 
 - our fixed system prompt (the reviewer instructions and the reply's JSON schema);
 - a fixed one-line notice that everything inside the data markers is untrusted repository
-  data, not instructions;
+  data, not instructions, and that a block ends only at the exact per-call end-marker line;
 - the pull request title, author, and base/head branch names;
 - the regression-risk level, its reasons and up to ten top impacts (symbol, change kind,
   path, caller count, tested flag);
 - the in-diff tool findings (tool, rule, severity, location, title, redacted snippet);
-- per changed file: path, status, `+additions -deletions` and its **redacted patch**.
+- per changed file: path, status, `+additions -deletions` and its **redacted patch**. Each
+  added and context line carries its line number in the new file (for example
+  `  12 +    return total / count`), so the AI can cite exact lines. A file the pull request
+  deletes (status `removed`) is listed as `path (removed): patch withheld`: its content is
+  never sent.
 
 **What is never sent:** whole files or any snapshot content beyond the patches, `.env` or
 any other configuration of this service, the GitHub token, the Anthropic key, repository
@@ -472,17 +477,25 @@ lower-priority patches first, then findings, then file lines.
 - every line that a gitleaks finding of the revision covers (in the diff or not) is replaced
   by `***REDACTED (secret detected on this line)***` in patches and snippets;
 - every line of a private key block (`BEGIN ... PRIVATE KEY` up to `END ... PRIVATE KEY`,
-  or to the end of the patch) is replaced the same way, removed lines included;
+  or to the end of the patch) is replaced the same way, removed lines included. When a hunk
+  starts inside a key (an `END ... PRIVATE KEY` line with no `BEGIN` in view), every line of
+  that hunk up to the `END` line is replaced;
+- removed (`-`) lines that look like a credential assignment (a name containing `password`,
+  `passwd`, `pwd`, `secret`, `token`, `api_key`/`apikey`, `private_key`, `auth` or
+  `credential`, then `:` or `=` and a value of 6 or more characters) are replaced the same
+  way. gitleaks scans only the head snapshot, so removed lines never get its line numbers;
+- hunk headers are sent as their line range only (`@@ -1,4 +1,5 @@`); the function-context
+  text git adds after the second `@@` is dropped, and a malformed header is sent as `@@`;
 - well-known token formats (AWS access keys, GitHub tokens, Anthropic keys, Slack tokens,
   Google API keys, private key headers) are replaced by
   `***REDACTED (secret-like token)***` everywhere, removed (`-`) patch lines included.
 
 Known limits of redaction: a secret in a format gitleaks does not know (and not one of the
 token formats above), or in a file excluded from gitleaks (see
-[Deterministic tools](#deterministic-tools-plan-2c)), **can be sent**. Known gap: hunk
-headers (`@@ -1,4 +1,5 @@ def some_function():`) are never line-redacted, so the
-function-context text git puts after `@@` is sent with only the token-format check applied.
-If a repository must not leave the machine at all, use `tools_only`.
+[Deterministic tools](#deterministic-tools-plan-2c)), **can be sent**. The removed-line check
+is a name pattern, not a scanner: a removed secret that is not written as such an assignment
+(for example a bare token on its own line, or a connection URL with an embedded password)
+can still be sent. If a repository must not leave the machine at all, use `tools_only`.
 
 **`privacy_mode`** (per project, set on `POST /projects`): `full_ai` (default) allows the
 AI call above. With `tools_only`, nothing leaves the machine: no context is built, the
@@ -499,7 +512,7 @@ logged, printed or stored. Without a key the review records `ai_status: "unavail
 | `AI_PROVIDER` | `anthropic` | blank turns the AI off (`ai_status: "disabled"`) |
 | `AI_MODEL` | `claude-opus-5-5` | e.g. `AI_MODEL=claude-sonnet-5-5` for a cheaper, faster model |
 | `AI_EFFORT` | `high` | `low`, `medium`, `high`, `xhigh` or `max` |
-| `AI_MAX_OUTPUT_TOKENS` | `8000` | reply cap |
+| `AI_MAX_OUTPUT_TOKENS` | `16000` | cap on the model's thinking plus its reply |
 | `AI_TIMEOUT_SECONDS` | `300` | per attempt |
 | `AI_MAX_RETRIES` | `1` | SDK-level retries of a failed request |
 | `AI_MAX_INPUT_CHARS` | `120000` | context size cap |
@@ -516,7 +529,9 @@ not recovered is recorded as `ai_error: "refused"`.
 
 **Recommendation** (`recommendation`, with plain `recommendation_reasons`). It comes only
 from the tool-confirmed findings, the tool run coverage, the regression risk and the input
-completeness. The AI can never lower it, and can never cause `request_changes`:
+completeness. The AI can never lower it. Its only possible effect is upward and limited: an
+AI-suspected `high` finding that passed validation can raise `no_blocking_issues_found` to
+`review_carefully`. The AI can never cause `request_changes`:
 
 - `request_changes`: a tool-confirmed `critical` or `high` finding on changed lines;
 - `review_carefully`: otherwise, when the risk is not `low`, a `medium` tool finding is on
@@ -544,7 +559,11 @@ them when you display them; never render them as HTML or Markdown with links. Th
 **Failures** never block the review. `ai_status` is `done`, `skipped_privacy`, `disabled`,
 `budget_exceeded`, `unavailable` or `failed`, and `ai_error` is a fixed category (for
 example `not_configured`, `empty_context`, `auth`, `rate_limited`, `unavailable`,
-`refused`, `truncated`, `bad_output`), never error text. Every AI call writes one
+`rejected`, `refused`, `truncated`, `bad_output`), never error text. `unavailable` means the
+API could not be reached or answered with an outage-type status (timeout, network, 5xx,
+overloaded, and other statuses such as 402, 409 or 413). `rejected` means the API refused the
+request itself (400, 404 or 422: for example a beta flag, the output schema or the model
+name it does not accept); check `AI_MODEL` and run the live test. Every AI call writes one
 `llm_usage` row (tokens, model, `ok`/`error`), and the monthly cap is checked against
 those rows.
 
@@ -582,8 +601,10 @@ counts the AI-suspected findings, by severity.
 
 **Costs.** One call per review (plus a fallback attempt when the request is refused).
 The input is bounded by `AI_MAX_INPUT_CHARS` (120000 characters, roughly 30000-40000
-tokens) and the output by `AI_MAX_OUTPUT_TOKENS` (8000). Small pull requests use far
-less. Look up the current per-token prices of your `AI_MODEL` on Anthropic's pricing page.
+tokens) and the output by `AI_MAX_OUTPUT_TOKENS` (16000). On `claude-opus-5-5` this cap is
+shared by the model's adaptive thinking (which cannot be turned off on that model) and the
+reply, so a lower cap makes large reviews end as `truncated` while the tokens are still
+billed. Small pull requests use far less. Look up the current per-token prices of your `AI_MODEL` on Anthropic's pricing page.
 `AI_MONTHLY_TOKEN_CAP` stops AI calls for the rest of the UTC month once reached
 (`budget_exceeded`). Token counts include every attempt reported in the reply's usage
 iterations, so tokens spent on a refused attempt before a fallback are counted too. A
@@ -607,8 +628,9 @@ without `ANTHROPIC_API_KEY`.
 - No coding standards or project rules are applied yet (Plan 3).
 - The drafted change request is not posted to GitHub.
 - Prompt injection in the code under review can still skew the AI's prose (summary, triage,
-  suggested findings). It can never change the recommendation, and suggested findings must
-  still pass the diff validation.
+  suggested findings). It can never lower the recommendation or cause `request_changes`; at
+  most an injected `high` AI finding that passes the diff validation raises it to
+  `review_carefully`.
 - A review job queued before review was turned off for the project does nothing.
 - The review job keeps its lease and an open database transaction for up to about 11
   minutes during the AI call (`AI_TIMEOUT_SECONDS * (AI_MAX_RETRIES + 1)`). A

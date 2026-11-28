@@ -158,7 +158,13 @@ def test_prompt_rules():
     for verdict in ("confirmed", "likely_false_positive", "unsure"):
         assert verdict in p
     assert "only the JSON object" in p
-    assert len(p) < 2500
+    # Line numbers: the patch shows new-file numbers; evidence quotes drop the prefixes.
+    assert "new version of the file" in p and "start_line and end_line" in p
+    assert "without the line number" in p
+    # Data boundary: only the exact announced end marker closes a block.
+    assert "announced" in p and "exact end marker" in p
+    assert "a line ending with >>>" not in p
+    assert len(p) < 3000
 
 
 def test_prompt_substitutes_max_findings():
@@ -337,14 +343,19 @@ def test_duplicate_of_tool_finding():
 
 
 def test_over_cap_keeps_highest_severity_then_lowest_line():
+    # Six distinct findings (titles and evidence differ: none is an AI-vs-AI duplicate).
     fs = [
-        finding(severity="low", start_line=3, end_line=3, evidence="def load(path):"),
-        finding(severity="info", start_line=3, end_line=3, evidence="def load(path):"),
-        finding(severity="high", start_line=5, end_line=5),
-        finding(severity="medium", start_line=4, end_line=4, evidence="open(path).read()"),
-        finding(severity="high", start_line=4, end_line=4, evidence="open(path).read()"),
+        finding(severity="low", start_line=3, end_line=3, evidence="def load(path):",
+                title="t-low"),
+        finding(severity="info", start_line=3, end_line=3, evidence="def load(path)",
+                title="t-info"),
+        finding(severity="high", start_line=5, end_line=5, title="t-high5"),
+        finding(severity="medium", start_line=4, end_line=4,
+                evidence="data = open(path).read()", title="t-medium4"),
+        finding(severity="high", start_line=4, end_line=4, evidence="open(path).read()",
+                title="t-high4"),
         finding(path="app/other.py", severity="medium", start_line=2, end_line=2,
-                evidence="compute_value(x)"),
+                evidence="compute_value(x)", title="t-other"),
     ]
     r = run(output(findings=fs), ai_max_ai_findings=3)
     assert [(f.severity, f.start_line) for f in r.findings] == [
@@ -375,3 +386,25 @@ def test_counters_always_ints():
     r = run(output(findings=[finding(), finding(path="nope.py")]))
     assert all(type(r.stats[k]) is int for k in STAT_KEYS)
     assert r.stats["dropped_path_not_in_pr"] == 1
+
+
+def test_ai_vs_ai_duplicates_dropped_before_the_cap():
+    fs = [
+        finding(start_line=5, end_line=5, title="eval of file contents"),
+        finding(start_line=5, end_line=5, title="  EVAL of   file contents"),  # same title
+        finding(start_line=5, end_line=5, title="other title"),  # same path/start/evidence
+        finding(severity="medium", start_line=4, end_line=4, evidence="open(path).read()",
+                title="file handle leak"),
+    ]
+    r = run(output(findings=fs), ai_max_ai_findings=2)
+    assert [(f.severity, f.start_line, f.title) for f in r.findings] == [
+        ("high", 5, "eval of file contents"), ("medium", 4, "file handle leak"),
+    ]
+    assert r.stats["dropped_duplicate_ai"] == 2
+    assert r.stats["dropped_over_cap"] == 0
+
+
+def test_evidence_copied_with_line_number_prefix_is_accepted():
+    for evidence in ("5 +    return eval(data)", " 4 +    data = open(path).read()"):
+        r = run(output(findings=[finding(start_line=4, end_line=5, evidence=evidence)]))
+        assert len(r.findings) == 1, evidence

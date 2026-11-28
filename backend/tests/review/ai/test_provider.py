@@ -21,6 +21,7 @@ from app.review.ai.types import (
     LLMProvider,
     LLMRateLimited,
     LLMRefused,
+    LLMRejected,
     LLMRequest,
     LLMResponse,
     LLMTruncated,
@@ -184,10 +185,12 @@ SDK_CASES = [
     (lambda: _status_err(anthropic.InternalServerError, 500), LLMUnavailable, "unavailable"),
     (lambda: _status_err(anthropic.InternalServerError, 503), LLMUnavailable, "unavailable"),
     (lambda: _status_err(anthropic.OverloadedError, 529), LLMUnavailable, "unavailable"),
-    (lambda: _status_err(anthropic.BadRequestError, 400), LLMUnavailable, "unavailable"),
-    (lambda: _status_err(anthropic.NotFoundError, 404), LLMUnavailable, "unavailable"),
-    (lambda: _status_err(anthropic.UnprocessableEntityError, 422), LLMUnavailable,
-     "unavailable"),
+    # Request-shape rejections (beta flag, schema, model name): their own category.
+    (lambda: _status_err(anthropic.BadRequestError, 400), LLMRejected, "rejected"),
+    (lambda: _status_err(anthropic.NotFoundError, 404), LLMRejected, "rejected"),
+    (lambda: _status_err(anthropic.UnprocessableEntityError, 422), LLMRejected, "rejected"),
+    (lambda: _status_err(anthropic.ConflictError, 409), LLMUnavailable, "unavailable"),
+    (lambda: _status_err(anthropic.RequestTooLargeError, 413), LLMUnavailable, "unavailable"),
     (lambda: _status_err(anthropic.APIStatusError, 402), LLMUnavailable, "unavailable"),
 ]
 
@@ -327,19 +330,20 @@ def test_iterations_tolerate_odd_entries():
 
 def test_categories_fixed_on_classes():
     assert {c: c.category for c in (
-        LLMNotConfigured, LLMAuthError, LLMRateLimited, LLMUnavailable, LLMRefused,
-        LLMTruncated, LLMBadOutput,
+        LLMNotConfigured, LLMAuthError, LLMRateLimited, LLMUnavailable, LLMRejected,
+        LLMRefused, LLMTruncated, LLMBadOutput,
     )} == {
         LLMNotConfigured: "not_configured",
         LLMAuthError: "auth",
         LLMRateLimited: "rate_limited",
         LLMUnavailable: "unavailable",
+        LLMRejected: "rejected",
         LLMRefused: "refused",
         LLMTruncated: "truncated",
         LLMBadOutput: "bad_output",
     }
-    for c in (LLMNotConfigured, LLMAuthError, LLMRateLimited, LLMUnavailable, LLMRefused,
-              LLMTruncated, LLMBadOutput):
+    for c in (LLMNotConfigured, LLMAuthError, LLMRateLimited, LLMUnavailable, LLMRejected,
+              LLMRefused, LLMTruncated, LLMBadOutput):
         assert issubclass(c, LLMError)
         assert str(c()) == c.category
 
@@ -418,7 +422,8 @@ def test_wire_request_through_installed_sdk():
 @pytest.mark.parametrize(
     "status,expected",
     [(401, LLMAuthError), (403, LLMAuthError), (429, LLMRateLimited),
-     (400, LLMUnavailable), (500, LLMUnavailable), (529, LLMUnavailable)],
+     (400, LLMRejected), (404, LLMRejected), (422, LLMRejected), (409, LLMUnavailable),
+     (413, LLMUnavailable), (500, LLMUnavailable), (529, LLMUnavailable)],
 )
 def test_wire_status_mapping_through_installed_sdk(status, expected):
     def handler(req):
@@ -485,7 +490,7 @@ def test_settings_defaults():
     assert s.ai_model == "claude-opus-5-5"
     assert s.ai_effort == "high"
     assert s.anthropic_api_key is None
-    assert s.ai_max_output_tokens == 8000
+    assert s.ai_max_output_tokens == 16000
     assert s.ai_timeout_seconds == 300
     assert s.ai_max_retries == 1
     assert s.ai_max_input_chars == 120_000
