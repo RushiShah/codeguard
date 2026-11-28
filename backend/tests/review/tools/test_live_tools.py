@@ -298,7 +298,7 @@ def test_gitleaks_findings_despite_config_ignore_file_and_inline_allow(main_run)
     _, finds = main_run
     leaks = by(finds, "gitleaks")
     assert by(leaks, rule="aws-access-token", path="app/flawed.py", line=4)
-    assert by(leaks, path="app/flawed.py", line=5)
+    assert by(leaks, rule="generic-api-key", path="app/flawed.py", line=5)
     assert by(leaks, rule="aws-access-token", path="app/flawed.py", line=6)
     assert by(leaks, rule="aws-access-token", path="app/suppressed.py", line=4)
     for f in leaks:

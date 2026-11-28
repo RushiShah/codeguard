@@ -504,20 +504,42 @@ def test_declared_mask_name_not_added_when_host_lacks_it(session, store, ctx, tm
     assert run.specs[0].mask_files == [".GitLeaksIgnore"]
 
 
-def test_declared_mask_name_needs_a_stored_variant(session, store, ctx, tmp_path):
-    rev = make_rev(session, store, ctx)
+def test_declared_mask_name_masked_when_casefold_disagrees_with_host(
+    session, store, ctx, tmp_path
+):
+    # The stored name uses a dotless i (U+0131): NFC + casefold does not equate it with
+    # ".gitleaksignore", but a host whose case table does would let gitleaks read it.
+    # Masking follows the host: the mounted directory resolves the declared name (here
+    # it really holds that file, so the test is deterministic on every host).
+    dotless = ".gitleaks" + chr(0x131) + "gnore"
+    rev = make_rev(session, store, ctx, files={"app.py": APP, dotless: b"x\n"})
     mounted = tmp_path / "mounted"
     mounted.mkdir()
     (mounted / ".gitleaksignore").write_bytes(b"x\n")
     run = go(session, _DirStore(store, mounted), rev, [gitleaks.ADAPTER])
+    assert ".gitleaksignore" in run.specs[0].mask_files
+    assert run.specs[0].mask_files == [".gitleaksignore"]
+
+
+def test_declared_mask_name_never_added_outside_src(session, store, ctx, tmp_path):
+    # A declared name that resolves outside the mounted directory is not masked.
+    rev = make_rev(session, store, ctx)
+    mounted = tmp_path / "mounted"
+    mounted.mkdir()
+    (tmp_path / "outside.cfg").write_bytes(b"x\n")
+    run = go(session, _DirStore(store, mounted), rev, [FakeAdapter(mask_paths=("../outside.cfg",))])
     assert run.specs[0].mask_files == []
 
 
 def test_mask_matches_unicode_normalised_name(session, store, ctx):
     nfc = "café.cfg"
     rev = make_rev(session, store, ctx, files={"app.py": APP, nfc: b"x\n"})
-    run = go(session, store, rev, [FakeAdapter(mask_paths=("CAFÉ.CFG",))])
-    assert run.specs[0].mask_files == [nfc]
+    declared = "CAFÉ.CFG"  # NFD, upper case
+    # A host that resolves the declared name (macOS APFS is normalisation- and
+    # case-insensitive) also gets that exact name masked.
+    host_resolves = (store.path_for(rev.snapshot_id) / declared).is_file()
+    run = go(session, store, rev, [FakeAdapter(mask_paths=(declared,))])
+    assert run.specs[0].mask_files == [nfc, *([declared] if host_resolves else [])]
 
 
 def test_mask_absent_in_any_case_gives_no_mask(session, store, ctx):

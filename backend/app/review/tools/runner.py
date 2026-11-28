@@ -297,7 +297,9 @@ def _host_has_file(src_dir: Path, rel: str) -> bool:
     """Whether the host filesystem resolves ``src_dir/rel`` to a regular file (so does a
     bind mount of it); case-insensitive on Windows/macOS hosts, exact on Linux."""
     try:
-        return (src_dir / rel).is_file()
+        target = src_dir / rel
+        root = src_dir.resolve()
+        return target.is_file() and root in target.resolve().parents
     except (OSError, ValueError):
         return False
 
@@ -384,8 +386,11 @@ def run_tools(
             # Verified live (Docker Desktop, Windows): a mount over the stored name
             # ".GitLeaksIgnore" does NOT hide it from a lookup of "/src/.gitleaksignore",
             # which still reads the real file. So when the host resolves the declared name
-            # to a file (case-insensitive filesystem), the declared name is masked too.
-            if variants and p not in masks and _host_has_file(src_dir, p):
+            # to a file (case-insensitive filesystem), the declared name is masked too,
+            # whether or not a stored name matches by path_key: the host's case rules can
+            # differ from casefold (e.g. dotless i). Never for a name the host does not
+            # resolve (a mount over a missing target fails the run).
+            if p not in masks and _host_has_file(src_dir, p):
                 masks.append(p)
         spec = ContainerSpec(
             image=adapter.image(settings),
