@@ -264,6 +264,146 @@ also the base-file size cap) and `MAX_BASE_FILES` (100 base files fetched per an
 - Each analysis re-parses the whole head snapshot, so cost grows with repository size. The
   worker logs the duration, files indexed and bytes read for each analysis.
 
+## Deterministic tools (Plan 2C)
+
+When a revision becomes `ready`, the worker also queues a `run_tools` job (next to
+`analyze_revision`). It runs three pinned open-source tools over the head snapshot, each in
+its own throw-away Docker container, and stores what they report as **findings**. The job
+uses no GitHub API and nothing is sent to an AI.
+
+| Tool | Checks |
+| --- | --- |
+| semgrep | our rule pack in `rules/semgrep/` (Python, JavaScript, PHP): `eval`/`exec`, shell commands, SQL built from strings or request data, unsafe YAML/pickle/`unserialize`, `innerHTML`, `child_process` |
+| gitleaks | committed secrets (gitleaks' default rules, with our `rules/gitleaks.toml`) |
+| ruff | Python syntax errors and likely runtime errors (`RUFF_SELECT`, default `E9,F63,F7,F82`) |
+
+**First-time setup.** Docker Desktop must be running whenever the worker runs. Pull the
+three images once (the worker never pulls; it runs with `--pull never`):
+
+```bash
+docker pull semgrep/semgrep:1.99.0
+docker pull zricethezav/gitleaks:v8.21.2
+docker pull ghcr.io/astral-sh/ruff:0.8.4
+```
+
+To change a version, set `SEMGREP_IMAGE`, `GITLEAKS_IMAGE` or `RUFF_IMAGE` in `.env` and pull
+that tag. Other settings: `TOOLS_ENABLED` (JSON list, default
+`["semgrep", "gitleaks", "ruff"]`), `TOOL_TIMEOUT_SECONDS` (180 per tool),
+`TOOLS_TOTAL_BUDGET_SECONDS` (600; no new tool starts after that), `TOOL_MEMORY` (`1g`),
+`TOOL_CPUS` (`1.0`), `TOOL_PIDS_LIMIT` (256), `TOOL_MAX_OUTPUT_BYTES` (20 MB),
+`MAX_FINDINGS_PER_TOOL` (500), `DOCKER_BIN` (`docker`) and `RULES_DIR` (`rules`, relative to
+`backend/`). Keep `TOOLS_TOTAL_BUDGET_SECONDS + TOOL_TIMEOUT_SECONDS + 100` below the 900 s
+job lease, or a slow run can be claimed a second time.
+
+**Sandbox.** The code under review is untrusted, so each container runs with
+`--network none`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`,
+`--user 65534:65534`, `--pids-limit`, `--memory`, `--cpus`, `--pull never` and a small
+`noexec` `/tmp`. The snapshot is mounted read-only at `/src` and the rules read-only at
+`/rules`. Output above the cap, a timeout or any abnormal exit kills and removes the
+container. Only fixed error strings are stored, never tool stderr.
+
+**The repository cannot switch the tools off.**
+
+- All inline suppression comments are disabled, so a developer cannot silence a finding in
+  the code under review: semgrep `nosemgrep` (`--disable-nosem`), gitleaks `gitleaks:allow`
+  (`--ignore-gitleaks-allow`), ruff `noqa` (`--ignore-noqa`).
+- Repository-side config is ignored: `.semgrepignore` (`--x-ignore-semgrepignore-files`),
+  `.gitleaks.toml` (our `--config` wins), `.gitleaksignore` (masked with an empty file,
+  whatever its letter case), `ruff.toml`/`.ruff.toml`/`pyproject.toml` (`--isolated`), and
+  `.gitignore` for all three tools.
+- `tests/` directories are scanned like any other code.
+
+Recheck these flags whenever you bump an image version (a renamed flag would fail the run,
+or silently re-enable a repository setting). `--x-ignore-semgrepignore-files` is
+experimental and the most likely to change.
+
+- semgrep: `--x-ignore-semgrepignore-files`, `--disable-nosem`
+- ruff: `--isolated`, `--ignore-noqa`, `--no-respect-gitignore`
+- gitleaks: `--ignore-gitleaks-allow`, `--gitleaks-ignore-path`
+
+**Secrets.** gitleaks runs with `--redact`, and its snippets are stored redacted
+(`***REDACTED***`). Any line that gitleaks flags is also replaced by
+`***REDACTED (secret detected on this line)***` in the snippets of other tools' findings. The
+gitleaks allowlist trades coverage for noise: files under `node_modules/`, `vendor/`,
+`dist/` and `build/`, `*.min.js`, lock files (`package-lock.json`, `composer.lock`,
+`yarn.lock`, `poetry.lock`) and files over about 2 MB are not scanned for secrets, so a secret
+hidden there is missed.
+
+**`in_diff`.** A finding is `in_diff: true` when its lines overlap the head-side lines that
+the pull request changed (a file without a patch counts as changed throughout). The others
+are in unchanged code. Both kinds are stored; the API shows only in-diff findings by default.
+Findings are kept only for text files in the snapshot and on lines that exist. Ruff findings
+in notebooks (`.ipynb`) are dropped, because their lines do not map to the file.
+
+**Failures** never fail the job. Each tool gets one `tool_runs` row whose `status` is
+`ok`, `unavailable`, `timeout`, `failed` or `output_too_large`, with a fixed `error`. For
+example, when Docker is not running or an image is missing:
+`"docker or the tool image is not available: run docker pull zricethezav/gitleaks:v8.21.2"`.
+Other errors include `tool timed out`, `tool exited with code 2`, `unparseable tool output`
+and `time budget exhausted`. Only unexpected errors (for example a database error) fail the
+job, which is then retried.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/revisions/{id}/findings` | `?in_diff=true` (default), `false` or `all`; `severity=`; `tool=`; `limit` (1-500, default 200); `offset` |
+| GET | `/revisions/{id}/tool-runs` | one row per tool, by tool name |
+
+Both answer 404 `revision not found` for an unknown revision. They return empty lists while
+the tools have not run yet. Findings are ordered in-diff first, then by severity (`critical`,
+`high`, `medium`, `low`, `info`), path and line. `total` counts every finding that matches
+the filters. An unknown `severity` or `tool` gives 422.
+
+```json
+{
+  "items": [
+    {"id": "5f0c8f7e-2d1b-4c43-9a51-0c6f0f3a9d11", "tool": "semgrep",
+     "rule_id": "codeguard.python.eval-exec", "severity": "high", "confidence": "medium",
+     "source": "tool_confirmed",
+     "title": "eval-exec",
+     "description": "eval()/exec() is called on a value that is not a string literal.",
+     "path": "vuln/py_eval.py", "start_line": 2, "end_line": 2,
+     "snippet": "    return eval(expr)",
+     "why": "Evaluating dynamic input runs arbitrary Python code ...",
+     "suggested_fix": "Avoid eval/exec. Parse data with ast.literal_eval ...",
+     "in_diff": true}
+  ],
+  "total": 1
+}
+```
+
+```json
+[
+  {"tool": "gitleaks", "status": "unavailable", "duration_ms": 41, "findings_total": 0,
+   "findings_stored": 0,
+   "error": "docker or the tool image is not available: run docker pull zricethezav/gitleaks:v8.21.2"},
+  {"tool": "ruff", "status": "ok", "duration_ms": 812, "findings_total": 1,
+   "findings_stored": 1, "error": null},
+  {"tool": "semgrep", "status": "ok", "duration_ms": 9450, "findings_total": 1,
+   "findings_stored": 1, "error": null}
+]
+```
+
+**Adding a semgrep rule.** Add it to the right file in `rules/semgrep/` (`python.yml`,
+`javascript.yml`, `php.yml`). Give it an id starting with `codeguard.` and `metadata`
+`severity`, `confidence`, `why` and `fix`. Do not put other YAML or JSON files under `rules/`:
+semgrep loads all of them. `tests/review/tools/test_rules.py` checks that the required rule
+ids are each present exactly once, that the pack stays small, and that no other rule files
+exist. Update its expectations when you add a rule.
+
+**Known limits**
+
+- No ESLint, PHPStan or `dart analyze` yet: they need the project's dependencies installed
+  and network access, which the sandbox does not allow.
+- The semgrep rule pack is small, our own, and pattern-based. Indirect data flows (a value
+  passed through variables or other functions) are not caught.
+- Results are facts reported by tools, not a verdict. A clean run does not mean the code is
+  safe, and a finding can be a false positive.
+- A permanently failed tools job (retries exhausted) stores no `tool_runs` rows, so it shows
+  only as missing tool runs.
+- Tools run only when a revision is ingested. Re-running them needs a new revision.
+- While the containers run, the job keeps a read-only database transaction open (no row
+  locks) for up to about 15 minutes.
+
 ## Known limits
 
 - **Unportable names.** A ZIP containing a name with `:`, a Windows-reserved name (`CON`,

@@ -25,6 +25,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
+from app.ingestion.collisions import path_key
 from app.ingestion.store import SnapshotStore
 from app.models import Finding, PullRequestFile, PullRequestRevision, SnapshotFile, ToolRun
 from app.review.tools import gitleaks, ruff, semgrep
@@ -319,7 +320,12 @@ def run_tools(
             SnapshotFile.snapshot_id == snapshot_id
         )
     ).all()
-    all_paths = {path for path, _ in snapshot_files}
+    # Mask paths match stored names by NFC + casefold: on a case-insensitive host
+    # filesystem (Docker Desktop bind mounts) a tool opening ".gitleaksignore" gets a
+    # stored ".GitLeaksIgnore", so every matching stored name is masked.
+    paths_by_key: dict[str, list[str]] = {}
+    for path in sorted(path for path, _ in snapshot_files):
+        paths_by_key.setdefault(path_key(path), []).append(path)
     text_paths = {path for path, is_binary in snapshot_files if not is_binary}
     ranges: dict[str, list[tuple[int, int]]] = {}
     for path, changed in session.execute(
@@ -359,8 +365,11 @@ def run_tools(
             continue
         masks: list[str] = []
         for p in getattr(adapter, "mask_paths", None) or ():
-            if p in all_paths and p not in masks:
-                masks.append(p)
+            if not isinstance(p, str):
+                continue
+            for stored in paths_by_key.get(path_key(p), ()):
+                if stored not in masks:
+                    masks.append(stored)
         spec = ContainerSpec(
             image=adapter.image(settings),
             args=adapter.spec_args(settings),

@@ -1,3 +1,4 @@
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -18,6 +19,7 @@ from app.ingestion.github_source import (
 from app.ingestion.store import LocalSnapshotStore
 from app.ingestion.types import RawFile
 from app.models import (
+    Finding,
     Job,
     Organization,
     Project,
@@ -26,9 +28,11 @@ from app.models import (
     PullRequestRevision,
     RevisionAnalysis,
     Snapshot,
+    ToolRun,
 )
 from app.review.github_api import ChangedFile, PullsPage, PullSummary
 from app.review.jobs import enqueue
+from app.review.tools.types import ContainerResult
 from app.worker import _configure_logging, _preflight, run_one, schedule_polls
 
 TOKEN = "ghp_SECRETTOKEN123"
@@ -454,9 +458,12 @@ def test_lost_lease_on_already_ready_revision_keeps_its_snapshot(sf, store):
     run(sf, store, FakeApi(files=changed()))
     with sf() as s:
         snap_id = s.get(PullRequestRevision, rid).snapshot_id
-        # keep the follow-up analysis job out of the way of this ingest-only scenario
+        # keep the follow-up analysis and tools jobs out of the way of this ingest-only
+        # scenario
         s.execute(
-            sa.update(Job).where(Job.kind == "analyze_revision").values(status="done")
+            sa.update(Job)
+            .where(Job.kind.in_(("analyze_revision", "run_tools")))
+            .values(status="done")
         )
         enqueue(s, "ingest_revision", str(rid), {"revision_id": str(rid)}, run_after=past())
         s.commit()
@@ -629,33 +636,52 @@ def analyses(sf):
         return list(s.scalars(sa.select(RevisionAnalysis)))
 
 
-def ingest_ready(sf, store):
-    """Run an ingest job to success; returns the revision id (analysis job then queued)."""
+def set_status(sf, kind, status):
+    with sf() as s:
+        s.execute(sa.update(Job).where(Job.kind == kind).values(status=status))
+        s.commit()
+
+
+def ingest_ready(sf, store, keep=("analyze_revision",)):
+    """Run an ingest job to success; returns the revision id. Of the two follow-up jobs
+    (analyze_revision, run_tools) only those in ``keep`` stay queued, the others are marked
+    done so the next ``run`` claims a known job."""
     rid = queue_ingest(sf)
     run(sf, store, AnalyzeApi(files=lib_changed()), fetcher_lib)
     assert job_of(sf, "ingest_revision").status == "done"
+    for kind in ("analyze_revision", "run_tools"):
+        if kind not in keep:
+            set_status(sf, kind, "done")
     return rid
 
 
-def test_successful_ingest_enqueues_one_analyze_job(sf, store):
-    rid = ingest_ready(sf, store)
+def kind_counts(sf):
+    with sf() as s:
+        return dict(s.execute(sa.select(Job.kind, sa.func.count()).group_by(Job.kind)).all())
+
+
+def test_successful_ingest_enqueues_one_analyze_and_one_tools_job(sf, store):
+    rid = ingest_ready(sf, store, keep=("analyze_revision", "run_tools"))
+    assert kind_counts(sf) == {"ingest_revision": 1, "analyze_revision": 1, "run_tools": 1}
     job = job_of(sf, "analyze_revision")
     assert job.status == "queued"
     assert job.dedupe_key == f"analyze:{rid}"
     assert job.payload == {"revision_id": str(rid)}
+    job = job_of(sf, "run_tools")
+    assert job.status == "queued"
+    assert job.dedupe_key == f"tools:{rid}"
+    assert job.payload == {"revision_id": str(rid)}
 
 
-def test_reingest_of_ready_revision_does_not_enqueue_analyze(sf, store):
+def test_reingest_of_ready_revision_does_not_enqueue_analyze_or_tools(sf, store):
     rid = ingest_ready(sf, store)
     with sf() as s:
         s.execute(sa.update(Job).values(status="done"))
         enqueue(s, "ingest_revision", str(rid), {"revision_id": str(rid)}, run_after=past())
         s.commit()
     run(sf, store, AnalyzeApi(files=lib_changed()), fetcher_lib)
+    assert kind_counts(sf) == {"ingest_revision": 2, "analyze_revision": 1, "run_tools": 1}
     with sf() as s:
-        assert s.scalar(
-            sa.select(sa.func.count()).select_from(Job).where(Job.kind == "analyze_revision")
-        ) == 1
         assert {j.status for j in s.scalars(sa.select(Job))} == {"done"}
 
 
@@ -786,3 +812,221 @@ def test_analyze_not_found_base_still_completes(sf, store):
     assert job_of(sf, "analyze_revision").status == "done"
     [a] = analyses(sf)
     assert a.status == "ready" and a.stats["base_files_fetched"] == 0
+
+
+def test_tools_enqueue_failure_rolls_back_ingest_and_cleans_snapshot(sf, store, monkeypatch):
+    rid = queue_ingest(sf)
+    from app import worker
+
+    real = worker.enqueue
+
+    def boom_on_tools(session, kind, *a, **k):
+        if kind == "run_tools":
+            raise RuntimeError("enqueue exploded")
+        return real(session, kind, *a, **k)
+
+    monkeypatch.setattr(worker, "enqueue", boom_on_tools)
+    run(sf, store, AnalyzeApi(files=lib_changed()), fetcher_lib)
+    assert not store.root.exists() or not any(store.root.iterdir())
+    with sf() as s:
+        assert s.get(PullRequestRevision, rid).status == "pending"
+        assert s.scalar(sa.select(sa.func.count()).select_from(Snapshot)) == 0
+    job = only_job(sf)  # the analyze job was rolled back with the ingest
+    assert job.status == "queued" and job.last_error == "RuntimeError"
+
+
+# ---- run_tools ----
+
+RUFF_APP = json.dumps([{
+    "cell": None, "code": "F821", "filename": "/src/app.py", "fix": None,
+    "location": {"column": 12, "row": 5}, "end_location": {"column": 18, "row": 5},
+    "message": "Undefined name `helper`", "noqa_row": 5,
+    "url": "https://docs.astral.sh/ruff/rules/undefined-name",
+}]).encode()
+RUFF_A = json.dumps([{
+    "cell": None, "code": "F821", "filename": "/src/a.py", "fix": None,
+    "location": {"column": 1, "row": 2}, "end_location": {"column": 2, "row": 2},
+    "message": "Undefined name `b`", "noqa_row": 2,
+    "url": "https://docs.astral.sh/ruff/rules/undefined-name",
+}]).encode()
+
+
+class ToolsRun:
+    """Fake container runner keyed by image; records the images it was asked for."""
+
+    def __init__(self, results=None, error=None):
+        self.results = dict(results or {})
+        self.error = error
+        self.images = []
+
+    def __call__(self, spec, settings):
+        self.images.append(spec.image)
+        if self.error is not None:
+            raise self.error
+        return self.results.get(spec.image, ContainerResult("unavailable", None, b"", 1))
+
+
+def use_tools_run(monkeypatch, fake):
+    from app import worker
+    from app.review.tools.runner import run_tools as real_run_tools
+
+    calls = []
+
+    def wrapper(session, store, revision, settings):
+        calls.append(revision.id)
+        real_run_tools(session, store, revision, settings, run=fake)
+
+    monkeypatch.setattr(worker, "run_tools", wrapper)
+    return calls
+
+
+def tools_ready(sf, store):
+    """Ingest to ready with only the run_tools follow-up job left queued."""
+    return ingest_ready(sf, store, keep=("run_tools",))
+
+
+def tool_rows(sf, rid):
+    with sf() as s:
+        runs = {
+            r.tool: (r.status, r.error, r.findings_total, r.findings_stored)
+            for r in s.scalars(sa.select(ToolRun).where(ToolRun.revision_id == rid))
+        }
+        found = [
+            (f.tool, f.rule_id, f.path, f.start_line, f.in_diff)
+            for f in s.scalars(
+                sa.select(Finding).where(Finding.revision_id == rid).order_by(Finding.path)
+            )
+        ]
+    return runs, found
+
+
+def test_tools_job_stores_findings_and_failures_without_failing(sf, store, monkeypatch):
+    rid = tools_ready(sf, store)
+    s = Settings()
+    fake = ToolsRun({
+        s.ruff_image: ContainerResult("ok", 1, RUFF_APP, 30),
+        s.semgrep_image: ContainerResult("timeout", None, b"", 9),
+    })
+    use_tools_run(monkeypatch, fake)
+    api = FakeApi(error=AssertionError("the tools job must not call GitHub"))
+    out, seen = run(sf, store, api)
+    assert out is True and seen == []  # no GitHub API client is created
+    job = job_of(sf, "run_tools")
+    assert job.status == "done" and job.attempts == 1 and job.last_error is None
+    assert fake.images == [s.semgrep_image, s.gitleaks_image, s.ruff_image]
+    runs, found = tool_rows(sf, rid)
+    assert runs == {
+        "semgrep": ("timeout", "tool timed out", 0, 0),
+        "gitleaks": (
+            "unavailable",
+            f"docker or the tool image is not available: run docker pull {s.gitleaks_image}",
+            0, 0,
+        ),
+        "ruff": ("ok", None, 1, 1),
+    }
+    assert found == [("ruff", "ruff:F821", "app.py", 5, False)]
+
+
+def test_tools_finding_on_changed_lines_is_in_diff(sf, store, monkeypatch):
+    rid = queue_ingest(sf)
+    run(sf, store, FakeApi(files=changed()))  # a.py lines 2-3 added
+    set_status(sf, "analyze_revision", "done")
+    result = ContainerResult("ok", 1, RUFF_A, 3)
+    use_tools_run(monkeypatch, ToolsRun({Settings().ruff_image: result}))
+    run(sf, store)
+    assert job_of(sf, "run_tools").status == "done"
+    assert tool_rows(sf, rid)[1] == [("ruff", "ruff:F821", "a.py", 2, True)]
+
+
+def test_tools_docker_unavailable_finishes_job_done(sf, store, monkeypatch):
+    rid = tools_ready(sf, store)
+    use_tools_run(monkeypatch, ToolsRun())  # every tool: docker unavailable
+    run(sf, store)
+    job = job_of(sf, "run_tools")
+    assert job.status == "done" and job.attempts == 1 and job.last_error is None
+    runs, found = tool_rows(sf, rid)
+    assert found == [] and set(runs) == {"semgrep", "gitleaks", "ruff"}
+    assert {r[0] for r in runs.values()} == {"unavailable"}
+    assert all(
+        r[1].startswith("docker or the tool image is not available: run docker pull ")
+        for r in runs.values()
+    )
+
+
+def test_tools_unexpected_error_retries_without_rows(sf, store, monkeypatch):
+    rid = tools_ready(sf, store)
+    use_tools_run(monkeypatch, ToolsRun(error=RuntimeError("daemon exploded " + TOKEN)))
+    run(sf, store)
+    job = job_of(sf, "run_tools")
+    assert job.status == "queued" and job.attempts == 1 and job.last_error == "RuntimeError"
+    assert tool_rows(sf, rid) == ({}, [])
+    with sf() as s:
+        r = s.get(PullRequestRevision, rid)
+        assert r.status == "ready" and r.error is None and r.snapshot_id is not None
+
+
+def test_exhausted_tools_job_fails_without_touching_revision(sf, store, monkeypatch):
+    rid = tools_ready(sf, store)
+    with sf() as s:
+        s.scalars(sa.select(Job).where(Job.kind == "run_tools")).one().max_attempts = 1
+        s.commit()
+    use_tools_run(monkeypatch, ToolsRun(error=RuntimeError("x")))
+    run(sf, store)
+    assert job_of(sf, "run_tools").status == "failed"
+    with sf() as s:
+        r = s.get(PullRequestRevision, rid)
+        assert (r.status, r.error) == ("ready", None) and r.snapshot_id is not None
+
+
+@pytest.mark.parametrize("case", ["missing", "pending", "disabled", "bad-id"])
+def test_tools_job_noop(sf, store, monkeypatch, case):
+    fake = ToolsRun()
+    calls = use_tools_run(monkeypatch, fake)
+    if case == "disabled":
+        rid = tools_ready(sf, store)
+        with sf() as s:
+            rev = s.get(PullRequestRevision, rid)
+            pr = s.get(PullRequest, rev.pull_request_id)
+            s.get(Project, pr.project_id).review_enabled = False
+            s.commit()
+    else:
+        with sf() as s:
+            if case == "missing":
+                rid = "00000000-0000-0000-0000-000000000001"
+            elif case == "bad-id":
+                rid = "not-a-uuid"
+            else:
+                rid = str(seed_revision(s, status="pending").id)
+            enqueue(s, "run_tools", f"tools:{rid}", {"revision_id": rid}, run_after=past())
+            s.commit()
+    assert run(sf, store)[0] is True
+    assert job_of(sf, "run_tools").status == "done"
+    assert calls == [] and fake.images == []
+    with sf() as s:
+        assert s.scalar(sa.select(sa.func.count()).select_from(ToolRun)) == 0
+
+
+def test_tools_worst_case_duration_fits_in_job_lease():
+    """The tools job keeps its lease while the containers run. The last tool starts before
+    the budget is used up and may then take its own timeout plus the sandbox's bounded
+    teardown (about 100 s). That must end before claim_next treats the job as stale."""
+    from app import worker
+
+    s = Settings()
+    teardown = 100
+    assert s.tools_total_budget_seconds + s.tool_timeout_seconds + teardown < worker.JOB_LEASE_S
+
+
+def test_run_one_claims_with_the_job_lease(sf, store, monkeypatch):
+    from app import worker
+
+    seen = []
+    real = worker.claim_next
+
+    def spy(session, **kw):
+        seen.append(kw.get("lock_timeout_s"))
+        return real(session, **kw)
+
+    monkeypatch.setattr(worker, "claim_next", spy)
+    run(sf, store)
+    assert seen == [worker.JOB_LEASE_S]

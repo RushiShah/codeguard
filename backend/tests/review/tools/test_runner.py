@@ -17,6 +17,7 @@ from app.models import (
     PullRequest,
     PullRequestFile,
     PullRequestRevision,
+    SnapshotFile,
     ToolRun,
 )
 from app.review.tools import gitleaks, ruff, semgrep
@@ -453,6 +454,42 @@ def test_real_gitleaks_adapter_masks_existing_ignore_file(session, store, ctx):
     rev = make_rev(session, store, ctx, files={"app.py": APP, ".gitleaksignore": b"x\n"})
     run = go(session, store, rev, [gitleaks.ADAPTER])
     assert run.specs[0].mask_files == [".gitleaksignore"]
+
+
+@pytest.mark.parametrize("stored", [".GitLeaksIgnore", ".GITLEAKSIGNORE", ".gitleaksignore"])
+def test_mask_matches_stored_name_case_insensitively(session, store, ctx, stored):
+    # On a case-insensitive host (Docker Desktop bind mounts on Windows/macOS) gitleaks'
+    # lookup of /src/.gitleaksignore resolves to the stored name, so that name is masked.
+    rev = make_rev(session, store, ctx, files={"app.py": APP, stored: b"x\n"})
+    run = go(session, store, rev, [gitleaks.ADAPTER])
+    assert run.specs[0].mask_files == [stored]
+
+
+def test_mask_matches_unicode_normalised_name(session, store, ctx):
+    nfc = "café.cfg"
+    rev = make_rev(session, store, ctx, files={"app.py": APP, nfc: b"x\n"})
+    run = go(session, store, rev, [FakeAdapter(mask_paths=("CAFÉ.CFG",))])
+    assert run.specs[0].mask_files == [nfc]
+
+
+def test_mask_absent_in_any_case_gives_no_mask(session, store, ctx):
+    rev = make_rev(session, store, ctx, files={"app.py": APP, "gitleaksignore.txt": b"x\n"})
+    run = go(session, store, rev, [gitleaks.ADAPTER])
+    assert run.specs[0].mask_files == []
+
+
+def test_every_stored_case_variant_is_masked_once(session, store, ctx):
+    # A case-sensitive store can hold two variants (the builder rejects them, so add the
+    # second row directly); both are masked, each once, even if declared twice.
+    rev = make_rev(session, store, ctx, files={"app.py": APP, ".gitleaksignore": b"x\n"})
+    session.add(SnapshotFile(
+        organization_id=rev.organization_id, snapshot_id=rev.snapshot_id,
+        path=".GitLeaksIgnore", size_bytes=2, sha256="0" * 64, is_binary=False,
+    ))
+    session.flush()
+    adapter = FakeAdapter(mask_paths=(".gitleaksignore", ".GITLEAKSIGNORE", 7))
+    run = go(session, store, rev, [adapter])
+    assert run.specs[0].mask_files == [".GitLeaksIgnore", ".gitleaksignore"]
 
 
 def test_env_passed_through(session, store, ctx):

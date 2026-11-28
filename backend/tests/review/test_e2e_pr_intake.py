@@ -220,7 +220,8 @@ def test_e2e_fork_pr_flow(env, caplog):
         with sf() as s:
             kinds = sorted(s.scalars(sa.select(Job.kind)))
             assert kinds == [
-                "analyze_revision", "ingest_revision", "poll_project", "poll_project"
+                "analyze_revision", "ingest_revision", "poll_project", "poll_project",
+                "run_tools",
             ]
 
         # Force-push: a new head SHA creates revision 2, revision 1 stays.
