@@ -293,6 +293,15 @@ def _run_one(
     return _Outcome(tool, "ok", duration), parsed
 
 
+def _host_has_file(src_dir: Path, rel: str) -> bool:
+    """Whether the host filesystem resolves ``src_dir/rel`` to a regular file (so does a
+    bind mount of it); case-insensitive on Windows/macOS hosts, exact on Linux."""
+    try:
+        return (src_dir / rel).is_file()
+    except (OSError, ValueError):
+        return False
+
+
 def _add_lines(lines: SecretLines, path: str, start: int, end: int) -> None:
     lines.setdefault(path, set()).update(range(start, end + 1))
 
@@ -322,7 +331,8 @@ def run_tools(
     ).all()
     # Mask paths match stored names by NFC + casefold: on a case-insensitive host
     # filesystem (Docker Desktop bind mounts) a tool opening ".gitleaksignore" gets a
-    # stored ".GitLeaksIgnore", so every matching stored name is masked.
+    # stored ".GitLeaksIgnore", so every matching stored name is masked, plus the
+    # declared name itself when the host resolves it (see the mask loop below).
     paths_by_key: dict[str, list[str]] = {}
     for path in sorted(path for path, _ in snapshot_files):
         paths_by_key.setdefault(path_key(path), []).append(path)
@@ -367,9 +377,16 @@ def run_tools(
         for p in getattr(adapter, "mask_paths", None) or ():
             if not isinstance(p, str):
                 continue
-            for stored in paths_by_key.get(path_key(p), ()):
+            variants = paths_by_key.get(path_key(p), ())
+            for stored in variants:
                 if stored not in masks:
                     masks.append(stored)
+            # Verified live (Docker Desktop, Windows): a mount over the stored name
+            # ".GitLeaksIgnore" does NOT hide it from a lookup of "/src/.gitleaksignore",
+            # which still reads the real file. So when the host resolves the declared name
+            # to a file (case-insensitive filesystem), the declared name is masked too.
+            if variants and p not in masks and _host_has_file(src_dir, p):
+                masks.append(p)
         spec = ContainerSpec(
             image=adapter.image(settings),
             args=adapter.spec_args(settings),

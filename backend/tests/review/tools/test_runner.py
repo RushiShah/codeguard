@@ -459,10 +459,58 @@ def test_real_gitleaks_adapter_masks_existing_ignore_file(session, store, ctx):
 @pytest.mark.parametrize("stored", [".GitLeaksIgnore", ".GITLEAKSIGNORE", ".gitleaksignore"])
 def test_mask_matches_stored_name_case_insensitively(session, store, ctx, stored):
     # On a case-insensitive host (Docker Desktop bind mounts on Windows/macOS) gitleaks'
-    # lookup of /src/.gitleaksignore resolves to the stored name, so that name is masked.
+    # lookup of /src/.gitleaksignore resolves to the stored name, so that name is masked,
+    # and (live-verified) the declared name too, since only a mount at the exact name
+    # gitleaks opens hides the file. On a case-sensitive host only the stored name.
     rev = make_rev(session, store, ctx, files={"app.py": APP, stored: b"x\n"})
+    host_resolves = (store.path_for(rev.snapshot_id) / ".gitleaksignore").is_file()
     run = go(session, store, rev, [gitleaks.ADAPTER])
-    assert run.specs[0].mask_files == [stored]
+    extra = [".gitleaksignore"] if host_resolves and stored != ".gitleaksignore" else []
+    assert run.specs[0].mask_files == [stored, *extra]
+
+
+class _DirStore:
+    """The real store for reads, but ``path_for`` returns a chosen directory."""
+
+    def __init__(self, inner, directory):
+        self._inner = inner
+        self._directory = directory
+
+    def get(self, snapshot_id, rel_path):
+        return self._inner.get(snapshot_id, rel_path)
+
+    def path_for(self, snapshot_id):
+        return self._directory
+
+
+def test_declared_mask_name_added_when_host_resolves_it(session, store, ctx, tmp_path):
+    # Stored as ".GitLeaksIgnore"; the mounted directory resolves ".gitleaksignore" (as a
+    # case-insensitive host does): both names are masked, stored name first.
+    rev = make_rev(session, store, ctx, files={"app.py": APP, ".GitLeaksIgnore": b"x\n"})
+    mounted = tmp_path / "mounted"
+    mounted.mkdir()
+    (mounted / ".gitleaksignore").write_bytes(b"x\n")
+    run = go(session, _DirStore(store, mounted), rev, [gitleaks.ADAPTER])
+    assert run.specs[0].mask_files == [".GitLeaksIgnore", ".gitleaksignore"]
+
+
+def test_declared_mask_name_not_added_when_host_lacks_it(session, store, ctx, tmp_path):
+    # A case-sensitive host: ".gitleaksignore" does not exist, so mounting over it would
+    # fail; only the stored name is masked.
+    rev = make_rev(session, store, ctx, files={"app.py": APP, ".GitLeaksIgnore": b"x\n"})
+    mounted = tmp_path / "mounted"
+    mounted.mkdir()
+    run = go(session, _DirStore(store, mounted), rev, [gitleaks.ADAPTER])
+    assert run.specs[0].mask_files == [".GitLeaksIgnore"]
+
+
+def test_declared_mask_name_needs_a_stored_variant(session, store, ctx, tmp_path):
+    rev = make_rev(session, store, ctx)
+    mounted = tmp_path / "mounted"
+    mounted.mkdir()
+    (mounted / ".gitleaksignore").write_bytes(b"x\n")
+    run = go(session, _DirStore(store, mounted), rev, [gitleaks.ADAPTER])
+    assert run.specs[0].mask_files == []
 
 
 def test_mask_matches_unicode_normalised_name(session, store, ctx):
@@ -488,8 +536,12 @@ def test_every_stored_case_variant_is_masked_once(session, store, ctx):
     ))
     session.flush()
     adapter = FakeAdapter(mask_paths=(".gitleaksignore", ".GITLEAKSIGNORE", 7))
+    host_resolves = (store.path_for(rev.snapshot_id) / ".GITLEAKSIGNORE").is_file()
     run = go(session, store, rev, [adapter])
-    assert run.specs[0].mask_files == [".GitLeaksIgnore", ".gitleaksignore"]
+    # The declared ".GITLEAKSIGNORE" is masked by its own name only where the host
+    # resolves it (case-insensitive filesystem).
+    extra = [".GITLEAKSIGNORE"] if host_resolves else []
+    assert run.specs[0].mask_files == [".GitLeaksIgnore", ".gitleaksignore", *extra]
 
 
 def test_env_passed_through(session, store, ctx):

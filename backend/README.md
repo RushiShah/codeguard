@@ -383,6 +383,14 @@ the filters. An unknown `severity` or `tool` gives 422.
 ]
 ```
 
+**Live tests (opt-in).** `tests/review/tools/test_live_tools.py` runs the real pinned images
+through the real sandbox and `run_tools` over a deliberately flawed snapshot: findings
+despite repository config and suppression comments, no raw secret stored, `in_diff`, a
+missing image (`unavailable`), a timeout, no network, read-only mounts and no container left
+behind. They are skipped by default. With Docker running and the three images pulled (above),
+run them with `CG_LIVE_TOOLS=1 .venv/Scripts/python -W error -m pytest -q
+tests/review/tools/test_live_tools.py` (about a minute). Re-run them after any image bump.
+
 **Adding a semgrep rule.** Add it to the right file in `rules/semgrep/` (`python.yml`,
 `javascript.yml`, `php.yml`). Give it an id starting with `codeguard.` and `metadata`
 `severity`, `confidence`, `why` and `fix`. Do not put other YAML or JSON files under `rules/`:
