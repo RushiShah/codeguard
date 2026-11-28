@@ -17,6 +17,7 @@ from app.models import (
     PullRequest,
     PullRequestFile,
     PullRequestRevision,
+    Review,
     RevisionAnalysis,
     ToolRun,
 )
@@ -120,6 +121,33 @@ class FindingOut(BaseModel):
     why: str
     suggested_fix: str | None
     in_diff: bool
+    # AI triage of a tool finding (advisory; never hides it): confirmed,
+    # likely_false_positive or unsure. The note is untrusted AI text.
+    triage: str | None
+    triage_note: str | None
+
+
+class ReviewOut(BaseModel):
+    """The stored review. ``ai_summary`` and ``ai_change_request`` are AI-generated,
+    untrusted text (escape when displaying); the recommendation never comes from them."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    revision_id: uuid.UUID
+    recommendation: str
+    recommendation_reasons: list
+    risk_level: str | None
+    ai_status: str
+    ai_error: str | None
+    ai_model: str | None
+    ai_summary: str | None
+    ai_change_request: str | None
+    inputs_incomplete: bool
+    input_tokens: int
+    output_tokens: int
+    stats: dict
+    created_at: datetime
+    counts: dict[str, dict[str, int]]
 
 
 class FindingsPage(BaseModel):
@@ -139,6 +167,7 @@ class ToolRunOut(BaseModel):
 
 
 InDiffFilter = Literal["true", "false", "all"]
+SourceFilter = Literal["tool_confirmed", "ai_suspected"]
 SeverityFilter = Literal[SEVERITIES]  # type: ignore[valid-type]
 ToolFilter = Literal[tuple(BUILTIN_ADAPTERS)]  # type: ignore[valid-type]
 _SEVERITY_RANK = case(
@@ -309,11 +338,13 @@ def list_revision_findings(
     in_diff: InDiffFilter = "true",
     severity: SeverityFilter | None = None,
     tool: ToolFilter | None = None,
+    source: SourceFilter | None = None,
     limit: int = Query(200, ge=1, le=500),
     offset: int = Query(0, ge=0, le=2**31 - 1),
     session: Session = Depends(get_session),
 ) -> FindingsPage:
-    """Tool findings, in-diff first, then severity (critical first), path, line and id.
+    """Findings (tool-confirmed and AI-suspected unless ``source`` narrows them), in-diff
+    first, then severity (critical first), path, line and id.
 
     ``total`` counts every row matching the filters. A revision without findings (not
     scanned yet, or clean) gives an empty page; 404 "revision not found".
@@ -326,6 +357,8 @@ def list_revision_findings(
         conditions.append(Finding.severity == severity)
     if tool is not None:
         conditions.append(Finding.tool == tool)
+    if source is not None:
+        conditions.append(Finding.source == source)
     total = session.scalar(select(func.count()).select_from(Finding).where(*conditions))
     rows = session.scalars(
         select(Finding)
@@ -337,6 +370,42 @@ def list_revision_findings(
         .offset(offset)
     )
     return FindingsPage(items=[FindingOut.model_validate(f) for f in rows], total=total or 0)
+
+
+@router.get("/revisions/{revision_id}/review", response_model=ReviewOut)
+def get_revision_review(
+    revision_id: uuid.UUID, session: Session = Depends(get_session)
+) -> ReviewOut:
+    """The stored review with finding counts by severity: ``tool_in_diff`` (tool-confirmed
+    findings on changed lines) and ``ai_suspected``. 404 "revision not found" /
+    "no review yet"."""
+    rev = _org_revision(session, revision_id)
+    review = session.scalars(
+        select(Review).where(
+            Review.revision_id == rev.id, Review.organization_id == rev.organization_id
+        )
+    ).first()
+    if review is None:
+        raise HTTPException(status_code=404, detail="no review yet")
+    counts: dict[str, dict[str, int]] = {
+        "tool_in_diff": dict.fromkeys(SEVERITIES, 0),
+        "ai_suspected": dict.fromkeys(SEVERITIES, 0),
+    }
+    for source, in_diff, severity, n in session.execute(
+        select(Finding.source, Finding.in_diff, Finding.severity, func.count())
+        .where(Finding.revision_id == rev.id, Finding.organization_id == rev.organization_id)
+        .group_by(Finding.source, Finding.in_diff, Finding.severity)
+    ):
+        if source == "ai_suspected":
+            name = "ai_suspected"
+        elif source == "tool_confirmed" and in_diff:
+            name = "tool_in_diff"
+        else:
+            continue
+        if severity in counts[name]:
+            counts[name][severity] += n
+    data = {k: getattr(review, k) for k in ReviewOut.model_fields if k != "counts"}
+    return ReviewOut(**data, counts=counts)
 
 
 @router.get("/revisions/{revision_id}/tool-runs", response_model=list[ToolRunOut])

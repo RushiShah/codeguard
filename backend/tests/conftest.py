@@ -71,6 +71,21 @@ def _no_real_tool_containers(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_review_in_worker(monkeypatch):
+    """The worker's review_revision job reaches no provider and stores nothing: it is a
+    deterministic stub that reports the review done (queue-draining tests then see every
+    job finish). Tests that need the real review monkeypatch ``app.worker.review_revision``
+    themselves, for example with the real function and a fake ``provider_factory``."""
+    from app import worker
+    from app.review.reviewer import ReviewOutcome
+
+    def stub(session, store, revision, settings, **kw):
+        return ReviewOutcome("done")
+
+    monkeypatch.setattr(worker, "review_revision", stub)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_llm_provider(monkeypatch):
     """No test reaches a real LLM: the provider factory raises unless a test overrides it
     (``monkeypatch.setattr(app.review.ai.provider, "get_provider", ...)``). Production code

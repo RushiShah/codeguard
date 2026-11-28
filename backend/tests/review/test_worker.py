@@ -26,6 +26,7 @@ from app.models import (
     PullRequest,
     PullRequestFile,
     PullRequestRevision,
+    Review,
     RevisionAnalysis,
     Snapshot,
     ToolRun,
@@ -668,14 +669,17 @@ def set_status(sf, kind, status):
         s.commit()
 
 
+FOLLOW_UPS = ("analyze_revision", "run_tools", "review_revision")
+
+
 def ingest_ready(sf, store, keep=("analyze_revision",)):
-    """Run an ingest job to success; returns the revision id. Of the two follow-up jobs
-    (analyze_revision, run_tools) only those in ``keep`` stay queued, the others are marked
-    done so the next ``run`` claims a known job."""
+    """Run an ingest job to success; returns the revision id. Of the three follow-up jobs
+    (analyze_revision, run_tools, review_revision) only those in ``keep`` stay queued, the
+    others are marked done so the next ``run`` claims a known job."""
     rid = queue_ingest(sf)
     run(sf, store, AnalyzeApi(files=lib_changed()), fetcher_lib)
     assert job_of(sf, "ingest_revision").status == "done"
-    for kind in ("analyze_revision", "run_tools"):
+    for kind in FOLLOW_UPS:
         if kind not in keep:
             set_status(sf, kind, "done")
     return rid
@@ -686,9 +690,24 @@ def kind_counts(sf):
         return dict(s.execute(sa.select(Job.kind, sa.func.count()).group_by(Job.kind)).all())
 
 
-def test_successful_ingest_enqueues_one_analyze_and_one_tools_job(sf, store):
-    rid = ingest_ready(sf, store, keep=("analyze_revision", "run_tools"))
-    assert kind_counts(sf) == {"ingest_revision": 1, "analyze_revision": 1, "run_tools": 1}
+CLOCK = datetime(2030, 1, 1, 0, 0, 7, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The worker's own clock (used for the review job's started_at, run_after and wait)."""
+    from app import worker
+
+    now = {"t": CLOCK}
+    monkeypatch.setattr(worker, "_utcnow", lambda: now["t"])
+    return now
+
+
+def test_successful_ingest_enqueues_one_analyze_tools_and_review_job(sf, store, clock):
+    rid = ingest_ready(sf, store, keep=FOLLOW_UPS)
+    assert kind_counts(sf) == {
+        "ingest_revision": 1, "analyze_revision": 1, "run_tools": 1, "review_revision": 1,
+    }
     job = job_of(sf, "analyze_revision")
     assert job.status == "queued"
     assert job.dedupe_key == f"analyze:{rid}"
@@ -697,16 +716,23 @@ def test_successful_ingest_enqueues_one_analyze_and_one_tools_job(sf, store):
     assert job.status == "queued"
     assert job.dedupe_key == f"tools:{rid}"
     assert job.payload == {"revision_id": str(rid)}
+    job = job_of(sf, "review_revision")
+    assert job.status == "queued"
+    assert job.dedupe_key == f"review:{rid}:0"
+    assert job.payload == {"revision_id": str(rid), "started_at": CLOCK.isoformat(), "n": 0}
+    assert job.run_after == CLOCK + timedelta(seconds=20)
 
 
-def test_reingest_of_ready_revision_does_not_enqueue_analyze_or_tools(sf, store):
+def test_reingest_of_ready_revision_does_not_enqueue_follow_up_jobs(sf, store):
     rid = ingest_ready(sf, store)
     with sf() as s:
         s.execute(sa.update(Job).values(status="done"))
         enqueue(s, "ingest_revision", str(rid), {"revision_id": str(rid)}, run_after=past())
         s.commit()
     run(sf, store, AnalyzeApi(files=lib_changed()), fetcher_lib)
-    assert kind_counts(sf) == {"ingest_revision": 2, "analyze_revision": 1, "run_tools": 1}
+    assert kind_counts(sf) == {
+        "ingest_revision": 2, "analyze_revision": 1, "run_tools": 1, "review_revision": 1,
+    }
     with sf() as s:
         assert {j.status for j in s.scalars(sa.select(Job))} == {"done"}
 
@@ -858,6 +884,30 @@ def test_tools_enqueue_failure_rolls_back_ingest_and_cleans_snapshot(sf, store, 
         assert s.get(PullRequestRevision, rid).status == "pending"
         assert s.scalar(sa.select(sa.func.count()).select_from(Snapshot)) == 0
     job = only_job(sf)  # the analyze job was rolled back with the ingest
+    assert job.status == "queued" and job.last_error == "RuntimeError"
+
+
+def test_review_enqueue_failure_rolls_back_ingest_and_cleans_snapshot(sf, store, monkeypatch):
+    rid = queue_ingest(sf)
+    from app import worker
+
+    real = worker.enqueue
+    kinds = []
+
+    def boom_on_review(session, kind, *a, **k):
+        kinds.append(kind)
+        if kind == "review_revision":
+            raise RuntimeError("enqueue exploded")
+        return real(session, kind, *a, **k)
+
+    monkeypatch.setattr(worker, "enqueue", boom_on_review)
+    run(sf, store, AnalyzeApi(files=lib_changed()), fetcher_lib)
+    assert kinds == ["analyze_revision", "run_tools", "review_revision"]
+    assert not store.root.exists() or not any(store.root.iterdir())
+    with sf() as s:
+        assert s.get(PullRequestRevision, rid).status == "pending"
+        assert s.scalar(sa.select(sa.func.count()).select_from(Snapshot)) == 0
+    job = only_job(sf)  # the analyze and tools jobs were rolled back with the ingest
     assert job.status == "queued" and job.last_error == "RuntimeError"
 
 
@@ -1056,3 +1106,322 @@ def test_run_one_claims_with_the_job_lease(sf, store, monkeypatch):
     monkeypatch.setattr(worker, "claim_next", spy)
     run(sf, store)
     assert seen == [worker.JOB_LEASE_S]
+
+
+# ---- review_revision ----
+
+ALL_TOOLS = ("semgrep", "gitleaks", "ruff")
+AFTER_START = CLOCK + timedelta(seconds=25)  # the first review job is due at CLOCK + 20 s
+
+
+def use_review(monkeypatch, real=False):
+    """Record the worker's review calls; ``real`` runs the real review_revision (no
+    provider: callers pass settings with a blank AI_PROVIDER)."""
+    from app import worker
+    from app.review.reviewer import ReviewOutcome
+    from app.review.reviewer import review_revision as real_review
+
+    calls = []
+
+    def recorder(session, store, revision, settings, **kw):
+        calls.append(revision.id)
+        if real:
+            return real_review(session, store, revision, settings, **kw)
+        return ReviewOutcome("done")
+
+    monkeypatch.setattr(worker, "review_revision", recorder)
+    return calls
+
+
+def review_ready(sf, store):
+    """Ingest to ready with only the first review_revision job left queued."""
+    return ingest_ready(sf, store, keep=("review_revision",))
+
+
+def add_inputs(sf, rid, analysis=True, tools=ALL_TOOLS):
+    with sf() as s:
+        rev = s.get(PullRequestRevision, rid)
+        if analysis:
+            s.add(RevisionAnalysis(
+                organization_id=rev.organization_id, revision_id=rid, status="ready",
+                error=None, risk_level="low", risk_reasons=[], changed_symbols=[],
+                impacts=[], stats={},
+            ))
+        for tool in tools:
+            s.add(ToolRun(
+                organization_id=rev.organization_id, revision_id=rid, tool=tool, status="ok",
+                version=None, duration_ms=1, findings_total=0, findings_stored=0, error=None,
+            ))
+        s.commit()
+
+
+def review_jobs(sf):
+    with sf() as s:
+        return list(s.scalars(
+            sa.select(Job).where(Job.kind == "review_revision").order_by(Job.run_after)
+        ))
+
+
+def run_review(sf, store, clock, at, **kw):
+    clock["t"] = at
+    api = FakeApi(error=AssertionError("the review job must not call GitHub"))
+    out, seen = run(sf, store, api, now=at, **kw)
+    assert out is True and seen == []  # no GitHub API client is created
+    return out
+
+
+def test_review_job_runs_when_inputs_are_complete(sf, store, monkeypatch, clock):
+    rid = review_ready(sf, store)
+    add_inputs(sf, rid)
+    calls = use_review(monkeypatch)
+    run_review(sf, store, clock, AFTER_START)
+    assert calls == [rid]
+    [job] = review_jobs(sf)
+    assert job.status == "done" and job.attempts == 1 and job.last_error is None
+
+
+@pytest.mark.parametrize(
+    ("analysis", "tools", "enabled"),
+    [
+        (False, ALL_TOOLS, list(ALL_TOOLS)),  # analysis missing
+        (True, ("semgrep", "ruff"), list(ALL_TOOLS)),  # one tool run missing
+        (True, (), list(ALL_TOOLS)),  # no tool runs yet
+        # as many rows as enabled tools, but not the enabled names: ruff is still missing
+        (True, ("semgrep", "gitleaks"), ["semgrep", "ruff"]),
+    ],
+)
+def test_review_job_waits_for_missing_inputs(
+    sf, store, monkeypatch, clock, analysis, tools, enabled
+):
+    rid = review_ready(sf, store)
+    add_inputs(sf, rid, analysis=analysis, tools=tools)
+    calls = use_review(monkeypatch)
+    run_review(sf, store, clock, AFTER_START,
+               settings=Settings(github_token=TOKEN, tools_enabled=enabled))
+    assert calls == []
+    first, successor = review_jobs(sf)
+    assert first.status == "done" and first.dedupe_key == f"review:{rid}:0"
+    assert successor.status == "queued" and successor.attempts == 0
+    assert successor.dedupe_key == f"review:{rid}:1"
+    assert successor.payload == {
+        "revision_id": str(rid), "started_at": CLOCK.isoformat(), "n": 1,
+    }
+    assert successor.run_after == AFTER_START + timedelta(seconds=30)
+    with sf() as s:
+        assert s.scalar(sa.select(sa.func.count()).select_from(Review)) == 0
+
+
+def test_review_successor_increments_again_then_runs_once_inputs_arrive(
+    sf, store, monkeypatch, clock
+):
+    rid = review_ready(sf, store)
+    calls = use_review(monkeypatch)
+    run_review(sf, store, clock, AFTER_START)
+    at = AFTER_START + timedelta(seconds=30)
+    run_review(sf, store, clock, at)
+    assert calls == []
+    jobs = review_jobs(sf)
+    assert [j.dedupe_key for j in jobs] == [f"review:{rid}:{n}" for n in range(3)]
+    assert [j.status for j in jobs] == ["done", "done", "queued"]
+    assert jobs[2].payload == {"revision_id": str(rid), "started_at": CLOCK.isoformat(), "n": 2}
+    assert jobs[2].run_after == at + timedelta(seconds=30)
+
+    add_inputs(sf, rid)
+    run_review(sf, store, clock, at + timedelta(seconds=30))
+    assert calls == [rid]
+    assert [j.status for j in review_jobs(sf)] == ["done", "done", "done"]
+
+
+def test_review_runs_with_incomplete_inputs_once_the_wait_is_over(
+    sf, store, monkeypatch, clock
+):
+    rid = review_ready(sf, store)
+    add_inputs(sf, rid, analysis=False, tools=("ruff",))
+    calls = use_review(monkeypatch, real=True)
+    cfg = Settings(github_token=TOKEN, ai_provider="", review_wait_seconds=600)
+    # One second before the deadline it still waits.
+    run_review(sf, store, clock, CLOCK + timedelta(seconds=599), settings=cfg)
+    assert calls == []
+    with sf() as s:
+        s.execute(sa.update(Job).where(Job.kind == "review_revision", Job.status == "queued")
+                  .values(run_after=past()))
+        s.commit()
+    run_review(sf, store, clock, CLOCK + timedelta(seconds=600), settings=cfg)
+    assert calls == [rid]
+    assert [j.status for j in review_jobs(sf)] == ["done", "done"]
+    with sf() as s:
+        [review] = s.scalars(sa.select(Review)).all()
+        assert review.revision_id == rid
+        assert review.inputs_incomplete is True and review.ai_status == "disabled"
+
+
+def test_review_does_not_wait_for_tools_when_tools_are_disabled(sf, store, monkeypatch, clock):
+    rid = review_ready(sf, store)
+    add_inputs(sf, rid, tools=())
+    calls = use_review(monkeypatch)
+    run_review(sf, store, clock, AFTER_START,
+               settings=Settings(github_token=TOKEN, tools_enabled=[]))
+    assert calls == [rid] and len(review_jobs(sf)) == 1
+
+
+def replace_review_job(sf, rid, payload):
+    with sf() as s:
+        s.execute(sa.update(Job).where(Job.kind == "review_revision").values(status="done"))
+        enqueue(s, "review_revision", f"review:{rid}:x", payload, run_after=past())
+        s.commit()
+
+
+@pytest.mark.parametrize(
+    "started_at",
+    ["missing", None, "", "not a date", 12345, ["2030-01-01"],
+     (CLOCK + timedelta(hours=1)).isoformat()],  # in the future: not trusted, run now
+)
+def test_review_with_bad_started_at_runs_now(sf, store, monkeypatch, clock, started_at):
+    rid = review_ready(sf, store)  # no inputs at all
+    payload = {"revision_id": str(rid), "n": 0}
+    if started_at != "missing":
+        payload["started_at"] = started_at
+    replace_review_job(sf, rid, payload)
+    calls = use_review(monkeypatch)
+    run_review(sf, store, clock, AFTER_START)
+    assert calls == [rid]
+    assert {j.status for j in review_jobs(sf)} == {"done"}
+
+
+def test_review_naive_started_at_is_utc(sf, store, monkeypatch, clock):
+    rid = review_ready(sf, store)
+    naive = CLOCK.replace(tzinfo=None).isoformat()
+    replace_review_job(sf, rid, {"revision_id": str(rid), "started_at": naive, "n": 4})
+    calls = use_review(monkeypatch)
+    run_review(sf, store, clock, AFTER_START)
+    assert calls == []
+    successor = review_jobs(sf)[-1]
+    assert successor.dedupe_key == f"review:{rid}:5"
+    assert successor.payload == {"revision_id": str(rid), "started_at": naive, "n": 5}
+
+
+@pytest.mark.parametrize("n", [None, "3", -1, True, 2.5])
+def test_review_bad_n_restarts_the_count(sf, store, monkeypatch, clock, n):
+    rid = review_ready(sf, store)
+    replace_review_job(
+        sf, rid, {"revision_id": str(rid), "started_at": CLOCK.isoformat(), "n": n}
+    )
+    use_review(monkeypatch)
+    run_review(sf, store, clock, AFTER_START)
+    successor = review_jobs(sf)[-1]
+    assert successor.status == "queued" and successor.dedupe_key == f"review:{rid}:1"
+    assert successor.payload["n"] == 1
+
+
+def test_review_successor_dedupe_hit_is_fine(sf, store, monkeypatch, clock):
+    rid = review_ready(sf, store)
+    with sf() as s:
+        enqueue(s, "review_revision", f"review:{rid}:1", {"revision_id": str(rid)},
+                run_after=CLOCK + timedelta(hours=1))
+        s.commit()
+    calls = use_review(monkeypatch)
+    run_review(sf, store, clock, AFTER_START)
+    assert calls == []
+    jobs = review_jobs(sf)
+    assert [(j.dedupe_key, j.status) for j in jobs] == [
+        (f"review:{rid}:0", "done"), (f"review:{rid}:1", "queued"),
+    ]
+    assert jobs[1].payload == {"revision_id": str(rid)}  # the existing job, untouched
+
+
+@pytest.mark.parametrize("case", ["missing", "pending", "disabled", "bad-id", "no-id"])
+def test_review_job_noop(sf, store, monkeypatch, clock, case):
+    calls = use_review(monkeypatch)
+    if case == "disabled":
+        rid = review_ready(sf, store)
+        with sf() as s:
+            rev = s.get(PullRequestRevision, rid)
+            pr = s.get(PullRequest, rev.pull_request_id)
+            s.get(Project, pr.project_id).review_enabled = False
+            s.commit()
+    else:
+        with sf() as s:
+            if case == "missing":
+                rid = "00000000-0000-0000-0000-000000000001"
+            elif case in ("bad-id", "no-id"):
+                rid = "not-a-uuid"
+            else:
+                rid = str(seed_revision(s, status="pending").id)
+            payload = {"started_at": CLOCK.isoformat(), "n": 0}
+            if case != "no-id":
+                payload["revision_id"] = rid
+            enqueue(s, "review_revision", f"review:{rid}:0", payload, run_after=past())
+            s.commit()
+    run_review(sf, store, clock, AFTER_START)
+    assert calls == []
+    [job] = review_jobs(sf)  # finished, and no successor queued
+    assert job.status == "done" and job.last_error is None
+
+
+def test_review_unexpected_error_retries(sf, store, monkeypatch, clock):
+    rid = review_ready(sf, store)
+    add_inputs(sf, rid)
+    from app import worker
+
+    def boom(*a, **k):
+        raise RuntimeError("provider exploded " + TOKEN)
+
+    monkeypatch.setattr(worker, "review_revision", boom)
+    run_review(sf, store, clock, AFTER_START)
+    [job] = review_jobs(sf)
+    assert job.status == "queued" and job.attempts == 1 and job.last_error == "RuntimeError"
+    with sf() as s:
+        r = s.get(PullRequestRevision, rid)
+        assert (r.status, r.error) == ("ready", None)
+
+
+def test_review_handler_is_registered():
+    from app import worker
+
+    assert worker._HANDLERS["review_revision"] is worker._handle_review
+
+
+def test_conftest_stub_replaces_the_review_by_default():
+    from app import worker
+    from app.review import reviewer
+
+    assert worker.review_revision is not reviewer.review_revision
+
+
+# ---- preflight: AI call within the job lease ----
+
+def ai_settings(**kw):
+    kw.setdefault("github_token", TOKEN)
+    kw.setdefault("ai_provider", "anthropic")
+    return Settings(**kw)
+
+
+@pytest.mark.parametrize(
+    ("timeout", "retries"), [(420, 1), (300, 2), (840, 0), (1000, 1)],
+)
+def test_preflight_refuses_ai_times_beyond_job_lease(timeout, retries, caplog):
+    settings = ai_settings(ai_timeout_seconds=timeout, ai_max_retries=retries)
+    with caplog.at_level(logging.ERROR, logger="app.worker"):
+        assert _preflight(settings) == 2
+    assert len(caplog.records) == 1
+    assert "AI_TIMEOUT_SECONDS" in caplog.text and "AI_MAX_RETRIES" in caplog.text
+    assert "900" in caplog.text and TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize(("timeout", "retries"), [(300, 1), (419, 1), (839, 0)])
+def test_preflight_allows_ai_times_inside_job_lease(timeout, retries):
+    assert _preflight(ai_settings(ai_timeout_seconds=timeout, ai_max_retries=retries)) == 0
+
+
+def test_preflight_default_ai_times_fit_in_job_lease():
+    fields = Settings.model_fields
+    timeout = fields["ai_timeout_seconds"].default
+    retries = fields["ai_max_retries"].default
+    assert (timeout, retries) == (300, 1)
+    assert timeout * (retries + 1) + 60 == 660 < 900
+    assert _preflight(ai_settings(ai_timeout_seconds=timeout, ai_max_retries=retries)) == 0
+
+
+@pytest.mark.parametrize("provider", ["", "   "])
+def test_preflight_ignores_ai_times_when_ai_disabled(provider):
+    assert _preflight(ai_settings(ai_provider=provider, ai_timeout_seconds=5000)) == 0

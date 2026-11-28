@@ -33,12 +33,20 @@ from app.ingestion.github_source import (
     fetch_repo,
 )
 from app.ingestion.store import LocalSnapshotStore, SnapshotStore
-from app.models import Job, Project, PullRequest, PullRequestRevision
+from app.models import (
+    Job,
+    Project,
+    PullRequest,
+    PullRequestRevision,
+    RevisionAnalysis,
+    ToolRun,
+)
 from app.review.analyze import analyze_revision
 from app.review.github_api import GitHubApi
 from app.review.ingest import ingest_revision
 from app.review.jobs import claim_next, complete, enqueue, fail
 from app.review.poller import poll_project
+from app.review.reviewer import review_revision
 from app.review.tools.runner import run_tools
 
 log = logging.getLogger(__name__)
@@ -53,6 +61,14 @@ MAX_BACKOFF_S = 900
 JOB_LEASE_S = 900
 # The sandbox's worst-case teardown after a tool's own timeout (see sandbox._cleanup).
 _TEARDOWN_S = 100
+# The review job's AI call holds the lease too: at most AI_TIMEOUT_SECONDS per attempt,
+# AI_MAX_RETRIES + 1 attempts, plus this margin for the context and the database work.
+_AI_MARGIN_S = 60
+# The first review job waits this long after ingest (the analysis and tools jobs usually
+# finish first); while inputs are missing it re-queues itself every REVIEW_RECHECK_S
+# until REVIEW_WAIT_SECONDS after started_at.
+REVIEW_FIRST_DELAY_S = 20
+REVIEW_RECHECK_S = 30
 
 
 class _TokenNotConfigured(Exception):
@@ -86,6 +102,14 @@ def _preflight(settings: Settings) -> int:
             "TOOLS_TOTAL_BUDGET_SECONDS + TOOL_TIMEOUT_SECONDS + %d s teardown (%d s) must "
             "stay below the %d s job lease; the review worker cannot start",
             _TEARDOWN_S, worst, JOB_LEASE_S,
+        )
+        return 2
+    ai_worst = settings.ai_timeout_seconds * (settings.ai_max_retries + 1) + _AI_MARGIN_S
+    if (settings.ai_provider or "").strip() and ai_worst >= JOB_LEASE_S:
+        log.error(
+            "AI_TIMEOUT_SECONDS * (AI_MAX_RETRIES + 1) + %d s (%d s) must stay below the "
+            "%d s job lease; the review worker cannot start",
+            _AI_MARGIN_S, ai_worst, JOB_LEASE_S,
         )
         return 2
     return 0
@@ -162,12 +186,18 @@ def _handle_ingest(session, claim, store, make_api, fetcher, token, settings):
     snapshot_id = revision.snapshot_id
     if revision.status == "ready":
         # Same transaction as the ingest result: the jobs are visible only if the ingest
-        # commits. A dedupe hit (None) is fine. If either enqueue fails, the caller rolls back
+        # commits. A dedupe hit (None) is fine. If any enqueue fails, the caller rolls back
         # and must not be left with an orphaned snapshot directory, so clean it up here.
         try:
             payload = {"revision_id": str(rid)}
             enqueue(session, "analyze_revision", f"analyze:{rid}", payload)
             enqueue(session, "run_tools", f"tools:{rid}", dict(payload))
+            now = _utcnow()
+            enqueue(
+                session, "review_revision", f"review:{rid}:0",
+                {**payload, "started_at": now.isoformat(), "n": 0},
+                run_after=now + timedelta(seconds=REVIEW_FIRST_DELAY_S),
+            )
         except BaseException:
             _delete_snapshot(store, snapshot_id)
             raise
@@ -211,11 +241,76 @@ def _handle_tools(session, claim, store, make_api, fetcher, token, settings):
     return None  # creates no snapshot
 
 
+def _started_at(value: object, now: datetime) -> datetime | None:
+    """The review's wait start from the payload; None (do not wait) when it is missing,
+    unparseable or in the future. A naive time is taken as UTC."""
+    if not isinstance(value, str):
+        return None
+    try:
+        started = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return started if started <= now else None
+
+
+def _review_inputs_missing(session, revision, settings) -> bool:
+    """True while the analysis row or a tool run of an enabled tool (by name) is missing."""
+    has_analysis = session.scalar(
+        select(RevisionAnalysis.id).where(RevisionAnalysis.revision_id == revision.id).limit(1)
+    ) is not None
+    if not has_analysis:
+        return True
+    enabled = set(settings.tools_enabled or [])
+    if not enabled:
+        return False
+    present = set(session.scalars(
+        select(ToolRun.tool).where(ToolRun.revision_id == revision.id).distinct()
+    ))
+    return not enabled <= present
+
+
+def _handle_review(session, claim, store, make_api, fetcher, token, settings):
+    """Store the revision's review once its analysis and tool runs are in, or once
+    REVIEW_WAIT_SECONDS have passed since ``started_at`` (the review then records
+    ``inputs_incomplete``). Until then it re-queues itself as ``review:<rid>:<n+1>`` and
+    finishes without reviewing. Uses no GitHub API and no token. The AI call (if any) is
+    made by review_revision, which never retries it and records failures by category."""
+    rid = _uuid(claim.payload.get("revision_id"))
+    revision = session.get(PullRequestRevision, rid) if rid else None
+    if revision is None or revision.status != "ready":
+        return None  # nothing to review; not an error
+    pr = session.get(PullRequest, revision.pull_request_id)
+    project = session.get(Project, pr.project_id) if pr else None
+    if project is None or not project.review_enabled:
+        return None  # review turned off since the job was queued; send nothing
+    now = _utcnow()
+    started = _started_at(claim.payload.get("started_at"), now)
+    if (
+        started is not None
+        and now < started + timedelta(seconds=settings.review_wait_seconds)
+        and _review_inputs_missing(session, revision, settings)
+    ):
+        n = claim.payload.get("n")
+        n = n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else 0
+        # Same transaction as this job's completion. A dedupe hit (None) is fine.
+        enqueue(
+            session, "review_revision", f"review:{rid}:{n + 1}",
+            {"revision_id": str(rid), "started_at": claim.payload["started_at"], "n": n + 1},
+            run_after=now + timedelta(seconds=REVIEW_RECHECK_S),
+        )
+        return None
+    review_revision(session, store, revision, settings)
+    return None  # creates no snapshot
+
+
 _HANDLERS = {
     "poll_project": _handle_poll,
     "ingest_revision": _handle_ingest,
     "analyze_revision": _handle_analyze,
     "run_tools": _handle_tools,
+    "review_revision": _handle_review,
 }
 
 

@@ -434,6 +434,178 @@ exist. Update its expectations when you add a rule.
   world-readable (for example a `umask` of `077`), the tools cannot read the files and report
   them as clean. Keep `SNAPSHOT_DIR` and its files world-readable on such hosts.
 
+## AI review and verdict (Plan 2D)
+
+When a revision becomes `ready`, the worker also queues a `review_revision` job (next to
+`analyze_revision` and `run_tools`, due 20 s later). It waits for the other two: while the
+analysis row or a `tool_runs` row for an enabled tool (`TOOLS_ENABLED`, by name) is missing,
+the job re-queues itself every 30 s, up to `REVIEW_WAIT_SECONDS` (900) after ingest. After
+that it reviews anyway and marks the review `inputs_incomplete`. The job then:
+
+1. computes the **recommendation** from the evidence (rules below; no AI involved), and
+2. when the project allows it, makes **one** AI call to Claude through Anthropic's API that
+   summarises the change, triages the in-diff tool findings, suggests extra "AI-suspected"
+   findings and drafts a change request.
+
+The review is always stored. If the AI is off, over budget or failing, you still get the
+deterministic recommendation. The job uses no GitHub API, and nothing is posted to GitHub.
+
+**What is sent to the AI** (and nothing else):
+
+- the pull request title, author, and base/head branch names;
+- the regression-risk level, its reasons and up to ten top impacts (symbol, change kind,
+  path, caller count, tested flag);
+- the in-diff tool findings (tool, rule, severity, location, title, redacted snippet);
+- per changed file: path, status, `+additions -deletions` and its **redacted patch**.
+
+**What is never sent:** whole files or any snapshot content beyond the patches, `.env` or
+any other configuration of this service, the GitHub token, the Anthropic key, repository
+name or URL, organization/project ids, findings outside the diff, and secrets that the
+redaction below recognises. The text is cut to `AI_MAX_INPUT_CHARS` (120000), dropping
+lower-priority patches first, then findings, then file lines.
+
+**Redaction** (before anything leaves the machine):
+
+- every line that a gitleaks finding of the revision covers (in the diff or not) is replaced
+  by `***REDACTED (secret detected on this line)***` in patches and snippets;
+- every line of a private key block (`BEGIN ... PRIVATE KEY` up to `END ... PRIVATE KEY`,
+  or to the end of the patch) is replaced the same way, removed lines included;
+- well-known token formats (AWS access keys, GitHub tokens, Anthropic keys, Slack tokens,
+  Google API keys, private key headers) are replaced by
+  `***REDACTED (secret-like token)***` everywhere, removed (`-`) patch lines included.
+
+Known limits of redaction: a secret in a format gitleaks does not know (and not one of the
+token formats above), or in a file excluded from gitleaks (see
+[Deterministic tools](#deterministic-tools-plan-2c)), **can be sent**. Known gap: hunk
+headers (`@@ -1,4 +1,5 @@ def some_function():`) are never line-redacted, so the
+function-context text git puts after `@@` is sent with only the token-format check applied.
+If a repository must not leave the machine at all, use `tools_only`.
+
+**`privacy_mode`** (per project, set on `POST /projects`): `full_ai` (default) allows the
+AI call above. With `tools_only`, nothing leaves the machine: no context is built, the
+provider is never created, and the review stores `ai_status: "skipped_privacy"` with the
+deterministic recommendation only.
+
+**Enable it.** Put your Anthropic API key in `backend/.env` as `ANTHROPIC_API_KEY=...`.
+That file is git-ignored; the key is handed only to the Anthropic client, and is never
+logged, printed or stored. Without a key the review records `ai_status: "unavailable"`
+(`ai_error: "not_configured"`). Settings (`.env`, upper case):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `AI_PROVIDER` | `anthropic` | blank turns the AI off (`ai_status: "disabled"`) |
+| `AI_MODEL` | `claude-opus-5-5` | e.g. `AI_MODEL=claude-sonnet-5-5` for a cheaper, faster model |
+| `AI_EFFORT` | `high` | `low`, `medium`, `high`, `xhigh` or `max` |
+| `AI_MAX_OUTPUT_TOKENS` | `8000` | reply cap |
+| `AI_TIMEOUT_SECONDS` | `300` | per attempt |
+| `AI_MAX_RETRIES` | `1` | SDK-level retries of a failed request |
+| `AI_MAX_INPUT_CHARS` | `120000` | context size cap |
+| `AI_MAX_AI_FINDINGS` | `15` | AI-suspected findings kept per review |
+| `AI_MONTHLY_TOKEN_CAP` | `5000000` | input + output tokens per UTC month, all reviews |
+| `REVIEW_WAIT_SECONDS` | `900` | how long a review waits for analysis and tools |
+
+`AI_TIMEOUT_SECONDS * (AI_MAX_RETRIES + 1) + 60` must stay below the 900 s job lease
+(default 660), or a slow call could be claimed a second time. The worker refuses to start
+otherwise (unless `AI_PROVIDER` is blank). The request asks for structured JSON output and
+opts in to Anthropic's server-side fallbacks, so a refused request can be answered by a
+fallback model. `ai_model` then shows the model that actually answered. A refusal that is
+not recovered is recorded as `ai_error: "refused"`.
+
+**Recommendation** (`recommendation`, with plain `recommendation_reasons`). It comes only
+from the tool-confirmed findings, the tool run coverage, the regression risk and the input
+completeness. The AI can never lower it, and can never cause `request_changes`:
+
+- `request_changes`: a tool-confirmed `critical` or `high` finding on changed lines;
+- `review_carefully`: otherwise, when the risk is not `low`, a `medium` tool finding is on
+  changed lines, a tool did not complete cleanly or scanned only partly, the inputs were
+  incomplete, or an AI-suspected `high` finding exists (reason
+  `AI-suspected high-severity issue (unverified)`);
+- `no_blocking_issues_found`: none of the above. Its reasons always end with "this is
+  evidence from automated checks, not an approval".
+
+This is **evidence, not approval**: no level means the change is safe to merge.
+
+**AI triage and AI findings are advisory.** The AI's verdict on a tool finding
+(`triage`: `confirmed`, `likely_false_positive` or `unsure`, with a `triage_note`) is shown
+next to the finding. It never hides, removes or changes a tool finding. AI-suspected
+findings (`source: "ai_suspected"`, `tool: "ai"`) are kept only when they are validated
+against the diff: the path must be a changed file whose patch the AI saw, the lines must
+overlap the changed lines, the quoted evidence must appear in the head file at those lines,
+and no tool finding may already cover them. The dropped ones are counted in `stats`.
+
+**AI text is untrusted.** `ai_summary`, `ai_change_request`, `triage_note` and every text
+field of an AI-suspected finding are written by a model that read untrusted code. Escape
+them when you display them; never render them as HTML or Markdown with links. The
+`change_request` is a draft only: nothing is posted.
+
+**Failures** never block the review. `ai_status` is `done`, `skipped_privacy`, `disabled`,
+`budget_exceeded`, `unavailable` or `failed`, and `ai_error` is a fixed category (for
+example `not_configured`, `empty_context`, `auth`, `rate_limited`, `unavailable`,
+`refused`, `truncated`, `bad_output`), never error text. Every AI call writes one
+`llm_usage` row (tokens, model, `ok`/`error`), and the monthly cap is checked against
+those rows.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/revisions/{id}/review` | 404 `revision not found` or `no review yet` |
+| GET | `/revisions/{id}/findings` | also `?source=tool_confirmed` or `ai_suspected` (422 otherwise); each item now has `triage` and `triage_note` |
+
+```json
+{
+  "revision_id": "b3b17772-3e65-41a6-b2be-c052cc9b6c21",
+  "recommendation": "review_carefully",
+  "recommendation_reasons": [
+    "ruff: 1 medium in changed lines", "regression risk: low",
+    "gitleaks did not complete cleanly (unavailable)",
+    "AI-suspected high-severity issue (unverified)"
+  ],
+  "risk_level": "low",
+  "ai_status": "done", "ai_error": null, "ai_model": "claude-opus-5-5",
+  "ai_summary": "Adds total() and show().",
+  "ai_change_request": "Please guard the division in total() at app.py:3.",
+  "inputs_incomplete": false, "input_tokens": 1500, "output_tokens": 250,
+  "stats": {"files_included": 1, "findings_included": 1, "input_truncated": false,
+            "dropped_outside_diff": 0, "...": "..."},
+  "created_at": "2026-11-28T12:00:00Z",
+  "counts": {
+    "tool_in_diff": {"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0},
+    "ai_suspected": {"critical": 0, "high": 1, "medium": 0, "low": 0, "info": 0}
+  }
+}
+```
+
+`counts.tool_in_diff` counts tool-confirmed findings on changed lines; `counts.ai_suspected`
+counts the AI-suspected findings, by severity.
+
+**Costs.** One call per review (plus a fallback attempt when the request is refused).
+The input is bounded by `AI_MAX_INPUT_CHARS` (120000 characters, roughly 30000-40000
+tokens) and the output by `AI_MAX_OUTPUT_TOKENS` (8000). Small pull requests use far
+less. Look up the current per-token prices of your `AI_MODEL` on Anthropic's pricing page.
+`AI_MONTHLY_TOKEN_CAP` stops AI calls for the rest of the UTC month once reached
+(`budget_exceeded`). Token counts include every attempt reported in the reply's usage
+iterations, so tokens spent on a refused attempt before a fallback are counted too. A
+request that fails before a reply (timeout, network) is recorded with 0 tokens, although
+Anthropic may still bill part of it.
+
+**Live test (opt-in).** `tests/review/ai/test_live_ai.py` calls the real API with your key.
+It is skipped by default. Run it with `CG_LIVE_AI=1 .venv/Scripts/python -W error -m pytest
+-q tests/review/ai/test_live_ai.py`, with `ANTHROPIC_API_KEY` set in `backend/.env`. It
+spends a small number of real tokens.
+
+**Known limits**
+
+- No in-job retry of the AI call (beyond the SDK's `AI_MAX_RETRIES`): a failed call is
+  recorded and the review is stored without AI output. Re-running needs a new revision.
+- One AI call per review; a large pull request is cut to `AI_MAX_INPUT_CHARS`
+  (`stats.input_truncated`), and dropped files are not reviewed by the AI.
+- The AI sees patches only, not whole files, so it can miss issues that need more context.
+- No coding standards or project rules are applied yet (Plan 3).
+- The drafted change request is not posted to GitHub.
+- Prompt injection in the code under review can still skew the AI's prose (summary, triage,
+  suggested findings). It can never change the recommendation, and suggested findings must
+  still pass the diff validation.
+- A review job queued before review was turned off for the project does nothing.
+
 ## Known limits
 
 - **Unportable names.** A ZIP containing a name with `:`, a Windows-reserved name (`CON`,
@@ -443,7 +615,8 @@ exist. Update its expectations when you add a rule.
   Windows the store uses extended-length paths, so deep paths work under a normal snapshot root.
 - **Path collisions.** If two names alias the same file on disk (for example Windows 8.3 short
   names such as `LONGFI~1.TXT`), the second is skipped and recorded as `path_collision`.
-- **`privacy_mode`** is stored but **not enforced** until phase 2 (nothing is sent to an AI yet).
+- **`privacy_mode`** is enforced by the AI review (see
+  [AI review and verdict (Plan 2D)](#ai-review-and-verdict-plan-2d)): `tools_only` sends nothing.
 - **No retention.** Snapshots are never deleted; there is no retention policy yet.
 - **Write-once, not write-protected.** The store never overwrites a file, but snapshot files
   are ordinary files on disk and are not made read-only.
