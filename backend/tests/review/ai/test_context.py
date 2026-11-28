@@ -224,7 +224,7 @@ def test_flagged_secret_line_is_redacted_everywhere(session, pr):
 
 
 def test_token_layer_redacts_minus_lines_and_title(session, pr):
-    pr.title = "Rotate " + GH_TOKEN
+    pr.title = "Rotate " + GH_TOKEN + " " + PEM
     session.flush()
     rev = make_rev(session, pr)
     patch = "\n".join([
@@ -234,8 +234,6 @@ def test_token_layer_redacts_minus_lines_and_title(session, pr):
         "-slack = " + SLACK,
         "-google = " + GOOGLE,
         "-pat = " + GH_PAT,
-        "-" + PEM,
-        "-MIIEowIBAAKCAQEA",
         " ctx " + AWS_KEY,
         "+safe",
     ])
@@ -243,12 +241,85 @@ def test_token_layer_redacts_minus_lines_and_title(session, pr):
     ctx = build_context(session, rev, settings())
     for raw in (GH_TOKEN, AWS_KEY, ANT_KEY, SLACK, GOOGLE, GH_PAT, PEM):
         assert raw not in ctx.text
-    assert "Rotate " + SECRET_TOKEN_MARKER in ctx.text
+    assert "Rotate " + SECRET_TOKEN_MARKER + " " + SECRET_TOKEN_MARKER in ctx.text
     assert "-aws = " + SECRET_TOKEN_MARKER in ctx.text
-    assert "-" + SECRET_TOKEN_MARKER in ctx.text
     assert " ctx " + SECRET_TOKEN_MARKER in ctx.text
     assert ctx.stats["secret_tokens_redacted"] == 8
     assert ctx.stats["secret_lines_redacted"] == 0
+
+
+PEM_END = "-----END " + "RSA PRIVATE" + " KEY-----"
+KEY_BODY = ["MIIEowIBAAKCAQEA" + "q" * 20, "Zm9vYmFy" + "r" * 30]
+
+
+def test_removed_multiline_private_key_is_redacted_whole(session, pr):
+    rev = make_rev(session, pr)
+    patch = "\n".join([
+        "@@ -1,6 +1,2 @@",
+        " before",
+        '-key = """' + PEM,
+        "-" + KEY_BODY[0],
+        "@@ broken header @@",
+        "-" + KEY_BODY[1],
+        "-" + PEM_END + '"""',
+        "+after",
+        " tail",
+    ])
+    add_file(session, rev, "keys.py", patch)
+    ctx = build_context(session, rev, settings())
+    for raw in (PEM, PEM_END, *KEY_BODY):
+        assert raw not in ctx.text
+    body = blocks(ctx)["files"].split("\n")
+    m = SECRET_LINE_MARKER
+    assert body[1:] == [
+        "@@ -1,6 +1,2 @@", " before", "-" + m, "-" + m,
+        "@@ broken header @@", "-" + m, "-" + m, "+after", " tail",
+    ]
+    assert ctx.stats["secret_lines_redacted"] == 4
+    assert ctx.stats["secret_tokens_redacted"] == 0
+
+
+def test_private_key_without_end_redacts_to_end_of_patch(session, pr):
+    rev = make_rev(session, pr)
+    patch = "\n".join([
+        "@@ -1,2 +1,1 @@",
+        "-" + PEM,
+        "-" + KEY_BODY[0],
+        "@@ -9,1 +9,2 @@",
+        "+" + KEY_BODY[1],
+        " still hidden",
+    ])
+    add_file(session, rev, "keys.py", patch)
+    add_file(session, rev, "next.py", "@@ -1 +1 @@\n+visible")
+    ctx = build_context(session, rev, settings())
+    for raw in (PEM, *KEY_BODY, "still hidden"):
+        assert raw not in ctx.text
+    assert "@@ -9,1 +9,2 @@" in ctx.text
+    assert " " + SECRET_LINE_MARKER in ctx.text
+    assert "+visible" in ctx.text  # the state does not carry into the next file
+    assert ctx.stats["secret_lines_redacted"] == 4
+
+
+def test_private_key_in_snippet_is_redacted(session, pr):
+    rev = make_rev(session, pr)
+    add_file(session, rev, "app.py", PATCH_APP)
+    add_finding(session, rev, "app.py", 1, 5, title="KEYSNIP",
+                snippet="\n".join(["x = 1", PEM, KEY_BODY[0], PEM_END, "y = 2"]))
+    ctx = build_context(session, rev, settings())
+    for raw in (PEM, PEM_END, KEY_BODY[0]):
+        assert raw not in ctx.text
+    m = SECRET_LINE_MARKER
+    nl = BS + "n"
+    assert "| KEYSNIP | x = 1" + nl + m + nl + m + nl + m + nl + "y = 2" in ctx.text
+    assert ctx.stats["secret_lines_redacted"] == 3
+
+
+def test_redact_patch_handles_private_key_blocks():
+    patch = "\n".join(["@@ -1 +1,3 @@", "+" + PEM, "+" + KEY_BODY[0], "+" + PEM_END, "+ok"])
+    m = SECRET_LINE_MARKER
+    assert redact_patch(patch, set()).split("\n") == [
+        "@@ -1 +1,3 @@", "+" + m, "+" + m, "+" + m, "+ok",
+    ]
 
 
 def test_only_the_listed_fields_leave_the_machine(session, pr):
@@ -511,3 +582,11 @@ def test_cap_sweep_is_a_hard_invariant(session, pr):
             assert f"{ref} | " in ctx.text
         for path in ctx.files:
             assert "== " + path + " (" in ctx.text
+
+
+def test_files_hold_the_cleaned_path_shown_in_text(session, pr):
+    rev = make_rev(session, pr)
+    add_file(session, rev, "odd" + chr(10) + "name.py", "@@ -1 +1 @@" + chr(10) + "+x")
+    ctx = build_context(session, rev, settings())
+    assert ctx.files == {"odd name.py"}
+    assert "== odd name.py (modified, +1 -0) ==" in ctx.text

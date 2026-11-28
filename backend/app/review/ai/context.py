@@ -4,13 +4,20 @@ This module is the data-egress boundary of the AI review stage. ``build_context`
 and only sends: a fixed preamble; the PR title, author and base/head refs; the risk level,
 risk reasons and up to ten top impacts (symbol, change kind, path, caller count, tested
 flag); the in-diff tool findings (tool, rule, severity, location, title, redacted snippet);
-and the changed files' patches (redacted). Nothing else: no file contents beyond patches,
-no snapshot reads, no repository name/URL, no tokens, no organization/project ids.
+and, per changed file, its path, status and +additions/-deletions counts plus its patch
+(redacted). Nothing else: no file contents beyond patches, no snapshot reads, no repository
+name/URL, no tokens, no organization/project ids.
 
-Secrets are redacted twice. Every line a stored ``gitleaks`` finding of the revision covers
-(in diff or not) is replaced in patches and snippets by ``SECRET_LINE_MARKER``; then every
-match of ``SECRET_TOKEN_PATTERNS`` (well-known token formats) is replaced by
+Secrets are redacted in layers. Every line a stored ``gitleaks`` finding of the revision
+covers (in diff or not), and every line of a private key block (BEGIN ... PRIVATE KEY up to
+and including END ... PRIVATE KEY, or to the end when no END line follows; any diff prefix,
+removed lines included) is replaced in patches and snippets by ``SECRET_LINE_MARKER``. Then
+every match of ``SECRET_TOKEN_PATTERNS`` (well-known token formats) is replaced by
 ``SECRET_TOKEN_MARKER`` in all untrusted text, removed (``-``) patch lines included.
+
+``stats["secret_lines_redacted"]`` counts marker lines in the content actually sent;
+``stats["secret_tokens_redacted"]`` counts every token replacement made while building,
+including in content the budget later dropped.
 """
 
 import re
@@ -68,6 +75,8 @@ _NL_ESCAPE = chr(92) + "n"
 
 # Same hunk header arithmetic as app/review/diff.py (independent copy on purpose).
 _HUNK_RE = re.compile(r"@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@")
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z ]{0,64}PRIVATE KEY-----")
+_PEM_END = re.compile(r"-----END [A-Z ]{0,64}PRIVATE KEY-----")
 
 
 @dataclass
@@ -82,46 +91,73 @@ class ReviewContext:
 # --- redaction -------------------------------------------------------------------------
 
 
+class _KeyBlocks:
+    """Private key blocks: a line containing a BEGIN ... PRIVATE KEY header, and every line
+    after it up to and including the first END ... PRIVATE KEY line, is secret. Matching
+    ignores any diff prefix; with no END line the block runs to the end (fail closed)."""
+
+    def __init__(self) -> None:
+        self.inside = False
+
+    def secret(self, line: str) -> bool:
+        if self.inside:
+            if _PEM_END.search(line) is not None:
+                self.inside = False
+            return True
+        m = _PEM_BEGIN.search(line)
+        if m is None:
+            return False
+        self.inside = _PEM_END.search(line, m.end()) is None
+        return True
+
+
 def _redact_patch(patch: str, secret_lines: set[int]) -> tuple[str, int]:
-    if not patch or not secret_lines:
+    if not patch:
         return patch, 0
     out: list[str] = []
     head: int | None = None  # None: not inside a well-formed hunk, no line numbers known
+    keys = _KeyBlocks()
     hits = 0
     for line in patch.split("\n"):
         if line.startswith("@@"):
+            # Hunk headers are never redacted and do not reset a private key block.
             m = _HUNK_RE.match(line)
             head = int(m.group(3)) if m is not None else None
             out.append(line)
             continue
         c = line[:1]
+        secret = keys.secret(line)
         if head is not None and c in ("+", " "):
-            if head in secret_lines:
-                cr = "\r" if line.endswith("\r") else ""
-                line = c + SECRET_LINE_MARKER + cr
-                hits += 1
+            secret = secret or head in secret_lines
             head += 1
         elif head is not None and line == "":
             head += 1  # a context line whose leading space was stripped (as diff.py counts)
         # "-" lines (removed side) and "\ No newline at end of file" consume no head line
+        if secret and line != "" and c != "\\":
+            cr = "\r" if line.endswith("\r") else ""
+            keep = c if c in ("+", "-", " ") else ""
+            line = keep + SECRET_LINE_MARKER + cr
+            hits += 1
         out.append(line)
     return "\n".join(out), hits
 
 
 def redact_patch(patch: str, secret_lines: set[int]) -> str:
     """Replace the content of each ``+``/`` `` line whose head line number is in
-    ``secret_lines`` with ``SECRET_LINE_MARKER`` (the one-character prefix is kept).
-    Lines after a malformed hunk header are left untouched. Never raises."""
+    ``secret_lines``, and of every line of a private key block (any prefix, see
+    ``_KeyBlocks``), with ``SECRET_LINE_MARKER``; the one-character prefix is kept.
+    Lines after a malformed hunk header get no line-number redaction. Never raises."""
     return _redact_patch(patch, secret_lines)[0]
 
 
 def _redact_snippet(snippet: str, start: int, secret_lines: set[int]) -> tuple[str, int]:
-    if not snippet or not secret_lines:
+    if not snippet:
         return snippet, 0
     out = []
+    keys = _KeyBlocks()
     hits = 0
     for i, line in enumerate(snippet.split("\n")):
-        if start + i in secret_lines:
+        if keys.secret(line) or start + i in secret_lines:
             out.append(SECRET_LINE_MARKER)
             hits += 1
         else:
@@ -291,7 +327,7 @@ def build_context(
         omitted = [f"[patch omitted: budget] {shown}"]
         if not p.patch_available or p.patch is None:
             entries.append(_FileEntry(
-                p.path, [f"{shown} ({status}): patch unavailable"], omitted, False, 0
+                shown, [f"{shown} ({status}): patch unavailable"], omitted, False, 0
             ))
             continue
         patch, hits = _redact_patch(
@@ -299,7 +335,7 @@ def build_context(
         )
         patch = clean(patch, one_line=False)
         header = f"== {shown} ({status}, +{_int(p.additions)} -{_int(p.deletions)}) =="
-        entries.append(_FileEntry(p.path, [header, *patch.split("\n")], omitted, True, hits))
+        entries.append(_FileEntry(shown, [header, *patch.split("\n")], omitted, True, hits))
 
     # Budget.
     def fixed_text(n_impacts: int, n_reasons: int, meta_limit: int) -> str:
