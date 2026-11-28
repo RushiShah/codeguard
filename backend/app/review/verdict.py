@@ -44,12 +44,30 @@ class Recommendation:
     reasons: list[str]
 
 
+_RISK_LEVELS = ("low", "medium", "high", "unknown")
+_RUN_STATUSES = ("ok", "unavailable", "timeout", "failed", "output_too_large")
+_WITHHELD = "reason withheld"
+_NAME_OK = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+
+
 def _sev(value: str) -> str:
     return value if value in _SEVERITIES else "info"
 
 
 def _clip(line: str) -> str:
     return line if len(line) <= MAX_REASON_LEN else line[: MAX_REASON_LEN - 3] + "..."
+
+
+def _name(tool: str) -> str:
+    return "".join(c if c in _NAME_OK else "?" for c in str(tool)[:32])
+
+
+def _scrub(line: str) -> str:
+    return _WITHHELD if "safe" in line.lower() else line
+
+
+def _rank(counts: Counter) -> int:
+    return next(i for i, s in enumerate(_SEVERITIES) if counts[s])
 
 
 def compute_recommendation(
@@ -72,40 +90,47 @@ def compute_recommendation(
     blocking = any(c[s] for c in per_tool.values() for s in _BLOCKING)
     medium = any(c["medium"] for c in per_tool.values())
 
-    reasons: list[str] = []
-    for tool in sorted(per_tool):
+    # Only these per-tool lines are capped; the fixed reasons below are never cut.
+    finding_lines: list[str] = []
+    for tool in sorted(per_tool, key=lambda t: (_rank(per_tool[t]), t)):
         parts = [f"{per_tool[tool][s]} {s}" for s in _SEVERITIES if per_tool[tool][s]]
-        reasons.append(f"{tool}: {', '.join(parts)} in changed lines")
+        finding_lines.append(f"{_name(tool)}: {', '.join(parts)} in changed lines")
+    if len(finding_lines) > MAX_REASONS:
+        extra = len(finding_lines) - MAX_REASONS
+        finding_lines = finding_lines[:MAX_REASONS] + [f"... and {extra} more"]
 
-    risk_text = "not available" if risk_level is None else risk_level
-    reasons.append(f"regression risk: {risk_text}")
-    risk_needs_care = risk_level != "low"
+    if risk_level is None:
+        risk_text = "not available"
+    elif risk_level in _RISK_LEVELS:
+        risk_text = risk_level
+    else:
+        risk_text = "unrecognised"
+    fixed = [f"regression risk: {risk_text}"]
 
     coverage = False
     for run in sorted(tool_runs, key=lambda r: r.tool):
-        if run.status != "ok" or run.error:
+        partial = isinstance(run.error, str) and bool(run.error.strip())
+        if run.status != "ok":
             coverage = True
-            detail = run.status if run.status != "ok" else "ok"
-            if run.error:
-                detail = f"{detail}, {run.error}"
-            reasons.append(f"{run.tool} did not complete cleanly ({detail})")
+            status = run.status if run.status in _RUN_STATUSES else "unrecognised"
+            fixed.append(f"{_name(run.tool)} did not complete cleanly ({status})")
+        elif partial:
+            coverage = True
+            fixed.append(f"{_name(run.tool)}: partial scan (see tool-runs)")
 
     if inputs_incomplete:
-        reasons.append("review inputs incomplete: some changes may not have been analyzed")
+        fixed.append("review inputs incomplete: some changes may not have been analyzed")
     if ai_high:
-        reasons.append(AI_HIGH_REASON)
+        fixed.append(AI_HIGH_REASON)
 
     if blocking:
         level = REQUEST_CHANGES
-    elif risk_needs_care or medium or coverage or inputs_incomplete or ai_high:
+    elif risk_level != "low" or medium or coverage or inputs_incomplete or ai_high:
         level = REVIEW_CAREFULLY
     else:
         level = NO_BLOCKING
 
-    reasons = [_clip(r) for r in reasons]
-    if len(reasons) > MAX_REASONS:
-        extra = len(reasons) - MAX_REASONS
-        reasons = reasons[:MAX_REASONS] + [f"... and {extra} more"]
+    reasons = finding_lines + fixed
     if level == NO_BLOCKING:
         reasons.append(EVIDENCE_LINE)
-    return Recommendation(level, reasons)
+    return Recommendation(level, [_scrub(_clip(r)) for r in reasons])

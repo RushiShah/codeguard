@@ -81,43 +81,50 @@ def test_high_risk_with_tool_high_is_request_changes_and_names_risk():
 
 
 @pytest.mark.parametrize(
-    "run",
+    "run,expected",
     [
-        ToolRunSummary("semgrep", "unavailable", None),
-        ToolRunSummary("semgrep", "failed", "timeout"),
-        ToolRunSummary("semgrep", "ok", "partial scan"),
-        ToolRunSummary("semgrep", "skipped", None),
+        (ToolRunSummary("semgrep", "unavailable", None), "semgrep did not complete cleanly (unavailable)"),
+        (ToolRunSummary("semgrep", "failed", "timeout"), "semgrep did not complete cleanly (failed)"),
+        (ToolRunSummary("semgrep", "weird", None), "semgrep did not complete cleanly (unrecognised)"),
+        (ToolRunSummary("semgrep", "ok", "partial scan"), "semgrep: partial scan (see tool-runs)"),
     ],
 )
-def test_tool_run_coverage_problem(run):
+def test_tool_run_coverage_problem(run, expected):
     r = rec(runs=[OK, run])
     assert r.level == "review_carefully"
-    assert any("semgrep" in x for x in r.reasons)
-    assert not any("ruff" in x and "not ok" in x for x in r.reasons)
+    assert r.reasons == ["regression risk: low", expected]
 
 
-def test_tool_run_error_text_in_reason_and_empty_error_is_fine():
-    r = rec(runs=[ToolRunSummary("semgrep", "ok", "partial scan")])
-    assert any("partial scan" in x for x in r.reasons)
-    assert rec(runs=[ToolRunSummary("semgrep", "ok", "")]).level == "no_blocking_issues_found"
+def test_error_text_is_never_echoed():
+    r = rec(runs=[ToolRunSummary("semgrep", "failed", "secret detail xyz")])
+    assert not any("xyz" in x for x in r.reasons)
 
 
-def test_long_run_error_is_capped_per_reason():
-    r = rec(runs=[ToolRunSummary("semgrep", "failed", "x" * 500)])
-    assert all(len(x) <= 200 for x in r.reasons)
+def test_empty_or_whitespace_error_is_not_a_problem():
+    for err in ("", "   ", chr(10) + " "):
+        assert rec(runs=[ToolRunSummary("semgrep", "ok", err)]).level == "no_blocking_issues_found"
+
+
+def test_tool_name_sanitised_and_clipped():
+    r = rec(runs=[ToolRunSummary("a b/" + "x" * 100, "failed", None)])
+    line = r.reasons[1]
+    assert line.startswith("a?b?" + "x" * 28 + " did not")
 
 
 def test_inputs_incomplete():
     r = rec(incomplete=True)
     assert r.level == "review_carefully"
-    assert any("incomplete" in x for x in r.reasons)
+    assert r.reasons == [
+        "regression risk: low",
+        "review inputs incomplete: some changes may not have been analyzed",
+    ]
 
 
 def test_ai_high_in_diff_is_review_carefully():
     for sev in ("high", "critical"):
         r = rec(findings=[f(sev, source="ai_suspected")])
         assert r.level == "review_carefully"
-        assert "AI-suspected high-severity issue (unverified)" in r.reasons
+        assert r.reasons == ["regression risk: low", "AI-suspected high-severity issue (unverified)"]
 
 
 def test_ai_never_requests_changes_or_escalates():
@@ -172,19 +179,66 @@ def test_deterministic_and_input_order_independent():
     assert rec(findings=a) == rec(findings=list(reversed(a)))
 
 
-def test_reasons_capped():
+def test_finding_lines_capped_and_fixed_reasons_survive():
+    findings = [f("high", tool=f"t{i:02d}") for i in range(30)] + [f("critical", tool="zz")]
+    runs = [ToolRunSummary("semgrep", "failed", None)]
+    r = rec(risk="high", runs=runs, findings=findings + [f("high", source="ai_suspected")],
+            incomplete=True)
+    assert r.level == "request_changes"
+    assert r.reasons[0] == "zz: 1 critical in changed lines"  # highest severity first
+    assert r.reasons[MAX_REASONS] == "... and 11 more"
+    assert r.reasons[MAX_REASONS + 1:] == [
+        "regression risk: high",
+        "semgrep did not complete cleanly (failed)",
+        "review inputs incomplete: some changes may not have been analyzed",
+        "AI-suspected high-severity issue (unverified)",
+    ]
+
+
+def test_many_failed_runs_are_all_kept():
     runs = [ToolRunSummary(f"t{i:02d}", "failed", None) for i in range(40)]
-    r = rec(runs=runs)
-    assert len(r.reasons) == MAX_REASONS + 1
-    assert r.reasons[-1].startswith("... and ")
-    assert all(len(x) <= 200 for x in r.reasons)
+    assert len(rec(runs=runs).reasons) == 41
 
 
 def test_evidence_line_only_when_no_blocking():
-    runs = [ToolRunSummary(f"t{i:02d}", "ok", "partial") for i in range(40)]
-    r = rec(runs=runs)
+    assert EVIDENCE_LINE not in rec(risk="high").reasons
+    assert EVIDENCE_LINE not in rec(findings=[f("high")]).reasons
+
+
+def test_odd_risk_string_is_unrecognised_and_careful():
+    r = rec(risk="LOW")
     assert r.level == "review_carefully"
-    assert EVIDENCE_LINE not in r.reasons  # only for no_blocking
+    assert r.reasons == ["regression risk: unrecognised"]
+
+
+def test_ai_unknown_severity_is_ignored():
+    assert rec(findings=[f("bogus", source="ai_suspected")]).level == "no_blocking_issues_found"
+
+
+def test_tool_critical_wins_over_everything():
+    r = rec(
+        risk=None,
+        runs=[ToolRunSummary("semgrep", "failed", None)],
+        findings=[f("critical"), f("high", source="ai_suspected")],
+        incomplete=True,
+    )
+    assert r.level == "request_changes"
+
+
+def test_safe_substring_is_withheld():
+    r = rec(runs=[ToolRunSummary("unsafe", "failed", None)], findings=[f("high", tool="unsafe")])
+    assert r.reasons[0] == "reason withheld"
+    assert "reason withheld" in r.reasons[1:]
+    assert not any("safe" in x.lower() for x in r.reasons)
+
+
+def test_exact_reasons_single_rules():
+    assert rec(findings=[f("high")]).reasons == [
+        "ruff: 1 high in changed lines", "regression risk: low"]
+    assert rec(findings=[f("medium")]).reasons == [
+        "ruff: 1 medium in changed lines", "regression risk: low"]
+    assert rec(risk="medium").reasons == ["regression risk: medium"]
+    assert rec().reasons == ["regression risk: low", EVIDENCE_LINE]
 
 
 @pytest.mark.parametrize(
@@ -192,11 +246,12 @@ def test_evidence_line_only_when_no_blocking():
     [
         (risk, runs, findings, inc)
         for risk, runs, findings, inc in itertools.product(
-            ["low", "medium", "high", "unknown", None],
+            ["low", "medium", "high", "unknown", None, "unsafe", "SAFE"],
             [
                 [OK],
                 [ToolRunSummary("semgrep", "failed", "timeout")],
                 [ToolRunSummary("semgrep", "unavailable", None)],
+                [ToolRunSummary("unsafe-tool", "ok", "this is safe")],
             ],
             [
                 [],
@@ -204,6 +259,7 @@ def test_evidence_line_only_when_no_blocking():
                 [f("medium")],
                 [f("high", source="ai_suspected")],
                 [f("info"), f("bogus", source="x")],
+                [f("high", tool="Safe tool")],
             ],
             [False, True],
         )
