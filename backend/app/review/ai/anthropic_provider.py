@@ -14,6 +14,7 @@ import anthropic
 from app.review.ai.types import (
     LLMAuthError,
     LLMBadOutput,
+    LLMError,
     LLMRateLimited,
     LLMRefused,
     LLMRequest,
@@ -24,6 +25,7 @@ from app.review.ai.types import (
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 _TRUNCATED = frozenset({"max_tokens", "model_context_window_exceeded"})
+_BILLED_ITERATIONS = frozenset({"message", "fallback_message"})
 
 
 class AnthropicProvider:
@@ -52,6 +54,9 @@ class AnthropicProvider:
         return f"AnthropicProvider(model={self.model!r}, effort={self.effort!r})"
 
     def complete_json(self, request: LLMRequest) -> LLMResponse:
+        # The mapped failure is raised after the except block so that neither __cause__
+        # nor __context__ references the SDK exception (its body and request headers).
+        failure: LLMError | None = None
         try:
             msg = self._client.beta.messages.create(
                 model=self.model,
@@ -65,32 +70,72 @@ class AnthropicProvider:
                 betas=[FALLBACK_BETA],
                 fallbacks="default",
             )
-        # Typed SDK classes only; the SDK exception (body, headers) is never chained.
+        # Typed SDK classes only.
         except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
-            raise LLMAuthError() from None
+            failure = LLMAuthError()
         except anthropic.RateLimitError:
-            raise LLMRateLimited() from None
+            failure = LLMRateLimited()
         except anthropic.AnthropicError:
             # Connection/timeout, 5xx/overloaded, and any other status (400/404/422/...).
-            raise LLMUnavailable() from None
+            failure = LLMUnavailable()
+        if failure is not None:
+            raise failure
 
         # Branch on stop_reason before reading content (refusals can carry partial output).
         if msg.stop_reason == "refusal":
             raise LLMRefused()
         if msg.stop_reason in _TRUNCATED:
             raise LLMTruncated()
+        if msg.stop_reason != "end_turn":
+            # pause_turn, tool_use, stop_sequence, compaction, None or unknown: not a
+            # complete structured reply.
+            raise LLMBadOutput()
         raw = next((b.text for b in msg.content if b.type == "text"), None)
         if raw is None:
             raise LLMBadOutput()
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            raise LLMBadOutput() from None
+        data = _parse_json(raw)
         if not isinstance(data, dict):
             raise LLMBadOutput()
+        input_tokens, output_tokens = _token_usage(msg.usage)
         return LLMResponse(
-            data=data,
-            model=msg.model,
-            input_tokens=msg.usage.input_tokens,
-            output_tokens=msg.usage.output_tokens,
+            data=data, model=msg.model, input_tokens=input_tokens, output_tokens=output_tokens
         )
+
+
+_INVALID = object()
+
+
+def _parse_json(raw: str):
+    """Parsed JSON, or ``LLMBadOutput`` raised outside the except block (no chained
+    decoder error carrying the reply text)."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = _INVALID
+    if data is _INVALID:
+        raise LLMBadOutput()
+    return data
+
+
+def _count(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _token_usage(usage) -> tuple[int, int]:
+    """(input, output) tokens. With server-side fallbacks the top-level usage covers only
+    the attempt that produced the reply; ``usage.iterations`` has one ``message`` entry per
+    requested-model attempt (a refused one included) and one ``fallback_message`` per
+    fallback attempt. Sum those, ignoring malformed entries, and never report less than
+    the top-level figure."""
+    top_in = _count(getattr(usage, "input_tokens", 0))
+    top_out = _count(getattr(usage, "output_tokens", 0))
+    iterations = getattr(usage, "iterations", None)
+    if not isinstance(iterations, (list, tuple)):
+        return top_in, top_out
+    sum_in = sum_out = 0
+    for entry in iterations:
+        if getattr(entry, "type", None) not in _BILLED_ITERATIONS:
+            continue
+        sum_in += _count(getattr(entry, "input_tokens", 0))
+        sum_out += _count(getattr(entry, "output_tokens", 0))
+    return max(top_in, sum_in), max(top_out, sum_out)

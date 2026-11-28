@@ -2,6 +2,7 @@ import json
 
 import anthropic
 import httpx2
+import pydantic
 import pytest
 from anthropic.types.beta import BetaMessage
 
@@ -198,8 +199,8 @@ def _assert_clean(exc: LLMError, category: str):
         assert leaked not in str(exc)
         assert leaked not in repr(exc)
         assert all(leaked not in str(a) for a in exc.args)
-    # The SDK exception (which carries the body and request) is not displayed as context.
-    assert exc.__suppress_context__ is True
+    # The SDK exception (which carries the body and request headers) is not reachable at all.
+    assert exc.__context__ is None
     assert exc.__cause__ is None
 
 
@@ -237,6 +238,91 @@ def test_response_mapping(resp, expected, category):
     assert str(exc) == category
     assert BODY_TEXT not in repr(exc)
     assert exc.__cause__ is None
+    assert exc.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "stop_reason", ["pause_turn", "tool_use", "stop_sequence", "compaction", None]
+)
+def test_only_end_turn_is_success(stop_reason):
+    p, _ = make(message([text('{"ok": true}')], stop_reason=stop_reason))
+    with pytest.raises(LLMBadOutput) as ei:
+        p.complete_json(REQ)
+    assert ei.value.__context__ is None
+
+
+def test_unknown_stop_reason_is_bad_output():
+    msg = message([text('{"ok": true}')]).model_copy(update={"stop_reason": "brand_new"})
+    p, _ = make(msg)
+    with pytest.raises(LLMBadOutput):
+        p.complete_json(REQ)
+
+
+# ---- token accounting with usage.iterations ----------------------------------------------
+
+
+def _iter(type_, inp, out, model="claude-opus-5-5"):
+    entry = {"type": type_, "input_tokens": inp, "output_tokens": out,
+             "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+             "cache_creation": None}
+    if type_ != "compaction":
+        entry["model"] = model
+    return entry
+
+
+def _with_iterations(iterations, usage=(100, 30), model="claude-opus-5"):
+    base = message([text('{"ok": true}')], model=model, usage=usage).model_dump(by_alias=True)
+    base["usage"]["iterations"] = iterations
+    return BetaMessage.model_validate(base)
+
+
+def test_refused_attempt_plus_fallback_counts_both():
+    msg = _with_iterations([
+        _iter("message", 100, 5, "claude-opus-5-5"),
+        _iter("fallback_message", 100, 30, "claude-opus-5"),
+    ])
+    p, _ = make(msg)
+    r = p.complete_json(REQ)
+    assert (r.input_tokens, r.output_tokens) == (200, 35)
+    assert r.model == "claude-opus-5"
+
+
+def test_iterations_absent_or_empty_uses_top_level():
+    for its in (None, []):
+        p, _ = make(_with_iterations(its, usage=(7, 9)))
+        r = p.complete_json(REQ)
+        assert (r.input_tokens, r.output_tokens) == (7, 9)
+
+
+def test_iterations_ignore_other_types_and_never_go_below_top_level():
+    msg = _with_iterations([
+        _iter("compaction", 5000, 5000),
+        _iter("advisor_message", 5000, 5000),
+        _iter("message", 3, 4),
+    ], usage=(50, 60))
+    p, _ = make(msg)
+    r = p.complete_json(REQ)
+    assert (r.input_tokens, r.output_tokens) == (50, 60)
+
+
+def test_iterations_tolerate_odd_entries():
+    class Odd:
+        type = "message"
+        input_tokens = None
+        output_tokens = "x"
+
+    msg = _with_iterations(None, usage=(10, 20))
+    odd_usage = msg.usage.model_copy(update={"iterations": [
+        Odd(), object(), None, {"type": "message"},
+        BetaMessage.model_validate(
+            {**message([]).model_dump(), "usage": {"input_tokens": 0, "output_tokens": 0,
+                                                   "iterations": [_iter("message", 15, 1)]}}
+        ).usage.iterations[0],
+    ]})
+    p, _ = make(msg.model_copy(update={"usage": odd_usage}))
+    r = p.complete_json(REQ)
+    # Only the one well-formed entry counts: 15 > 10 input; 1 < 20 output.
+    assert (r.input_tokens, r.output_tokens) == (15, 20)
 
 
 def test_categories_fixed_on_classes():
@@ -406,6 +492,20 @@ def test_settings_defaults():
     assert s.ai_max_ai_findings == 15
     assert s.ai_monthly_token_cap == 5_000_000
     assert s.review_wait_seconds == 900
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
+def test_ai_effort_accepts_levels(effort):
+    assert _settings(ai_effort=effort).ai_effort == effort
+
+
+@pytest.mark.parametrize("effort", ["hihg", "HIGH", "", "none"])
+def test_ai_effort_rejects_typos(effort, monkeypatch):
+    with pytest.raises(pydantic.ValidationError):
+        _settings(ai_effort=effort)
+    monkeypatch.setenv("AI_EFFORT", effort)
+    with pytest.raises(pydantic.ValidationError):
+        _settings()
 
 
 def test_anthropic_api_key_from_env(monkeypatch):

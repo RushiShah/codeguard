@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -44,7 +45,7 @@ class Settings(BaseSettings):
     # AI review (Plan 2D). Env ANTHROPIC_API_KEY.
     ai_provider: str = "anthropic"
     ai_model: str = "claude-opus-5-5"
-    ai_effort: str = "high"
+    ai_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
     anthropic_api_key: str | None = None
     ai_max_output_tokens: int = 8000
     ai_timeout_seconds: int = 300

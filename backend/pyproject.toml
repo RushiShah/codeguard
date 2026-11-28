@@ -19,7 +19,7 @@ dependencies = [
   "tree-sitter-typescript>=0.23",
   "tree-sitter-php>=0.23",
   "tree-sitter-dart>=0.1",
-  "anthropic>=2",
+  "anthropic>=2.14,<3",
 ]
 
 [project.optional-dependencies]
