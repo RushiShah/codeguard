@@ -7,6 +7,7 @@ host, which the fake would only have to emulate); it receives the base repo and 
 import json
 import logging
 import secrets
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -140,7 +141,10 @@ def env(sf, tmp_path, monkeypatch):
             schedule_polls(session)
             session.commit()
         n = 0
-        while run_one(sf, store, make_api, fetcher, settings=Settings(github_token=TOKEN)):
+        # Claim a minute ahead so the review_revision job (due 20 s after ingest) runs too.
+        now = datetime.now(timezone.utc) + timedelta(seconds=60)
+        while run_one(sf, store, make_api, fetcher, now=now,
+                      settings=Settings(github_token=TOKEN)):
             n += 1
             assert n < 20
 
@@ -221,7 +225,7 @@ def test_e2e_fork_pr_flow(env, caplog):
             kinds = sorted(s.scalars(sa.select(Job.kind)))
             assert kinds == [
                 "analyze_revision", "ingest_revision", "poll_project", "poll_project",
-                "run_tools",
+                "review_revision", "run_tools",
             ]
 
         # Force-push: a new head SHA creates revision 2, revision 1 stays.

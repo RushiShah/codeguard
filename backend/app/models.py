@@ -204,6 +204,9 @@ class Finding(_Common, Base):
         ),
         CheckConstraint("confidence in ('high','medium','low')", name="ck_findings_confidence"),
         CheckConstraint("source in ('tool_confirmed','ai_suspected')", name="ck_findings_source"),
+        CheckConstraint(
+            "triage in ('confirmed','likely_false_positive','unsure')", name="ck_findings_triage"
+        ),
         Index("ix_findings_revision_id_in_diff", "revision_id", "in_diff"),
     )
 
@@ -227,13 +230,66 @@ class Finding(_Common, Base):
     suggested_fix: Mapped[str | None] = mapped_column(Text, nullable=True)
     in_diff: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     fingerprint: Mapped[str] = mapped_column(String(64))
+    triage: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    triage_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class Review(_Common, Base):
+    __tablename__ = "reviews"
+    __table_args__ = (
+        UniqueConstraint("revision_id", name="uq_reviews_revision_id"),
+        CheckConstraint(
+            "recommendation in ('request_changes','review_carefully','no_blocking_issues_found')",
+            name="ck_reviews_recommendation",
+        ),
+        CheckConstraint(
+            "ai_status in ('done','skipped_privacy','unavailable','failed','budget_exceeded',"
+            "'disabled')",
+            name="ck_reviews_ai_status",
+        ),
+    )
+
+    revision_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("pull_request_revisions.id"), index=True
+    )
+    recommendation: Mapped[str] = mapped_column(String(32))
+    recommendation_reasons: Mapped[list] = mapped_column(JSON, default=list)
+    risk_level: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    ai_status: Mapped[str] = mapped_column(String(24))
+    # A category string only, never free text.
+    ai_error: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ai_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ai_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ai_change_request: Mapped[str | None] = mapped_column(Text, nullable=True)
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    inputs_incomplete: Mapped[bool] = mapped_column(Boolean, default=False)
+    stats: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class LlmUsage(_Common, Base):
+    __tablename__ = "llm_usage"
+    __table_args__ = (
+        CheckConstraint("status in ('ok','error')", name="ck_llm_usage_status"),
+        Index("ix_llm_usage_created_at", "created_at"),
+    )
+
+    revision_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("pull_request_revisions.id"), nullable=True
+    )
+    provider: Mapped[str] = mapped_column(String(32))
+    model: Mapped[str] = mapped_column(String(64))
+    input_tokens: Mapped[int] = mapped_column(Integer)
+    output_tokens: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16))
 
 
 class Job(_Common, Base):
     __tablename__ = "jobs"
     __table_args__ = (
         CheckConstraint(
-            "kind in ('poll_project','ingest_revision','analyze_revision','run_tools')",
+            "kind in ('poll_project','ingest_revision','analyze_revision','run_tools',"
+            "'review_revision')",
             name="ck_jobs_kind",
         ),
         CheckConstraint("status in ('queued','running','done','failed')", name="ck_jobs_status"),

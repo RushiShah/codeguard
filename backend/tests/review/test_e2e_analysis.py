@@ -9,6 +9,7 @@ import base64
 import json
 import logging
 import secrets
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -118,7 +119,10 @@ def env(sf, tmp_path, monkeypatch):
             schedule_polls(session)
             session.commit()
         n = 0
-        while run_one(sf, store, make_api, fetcher, settings=Settings(github_token=TOKEN)):
+        # Claim a minute ahead so the review_revision job (due 20 s after ingest) runs too.
+        now = datetime.now(timezone.utc) + timedelta(seconds=60)
+        while run_one(sf, store, make_api, fetcher, now=now,
+                      settings=Settings(github_token=TOKEN)):
             n += 1
             assert n < 20
 
@@ -144,9 +148,11 @@ def test_e2e_removed_function_with_caller_is_high_risk(env, caplog):
 
         with sf() as s:
             jobs = {j.kind: j for j in s.scalars(sa.select(Job))}
-            # run_tools runs too (conftest stub: Docker unavailable) and still ends done.
+            # run_tools runs too (conftest stub: Docker unavailable) and still ends done, and
+            # so does review_revision (conftest stub: no provider, stores nothing).
             assert set(jobs) == {
                 "poll_project", "ingest_revision", "analyze_revision", "run_tools",
+                "review_revision",
             }
             assert {j.status for j in jobs.values()} == {"done"}
             for j in jobs.values():

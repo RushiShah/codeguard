@@ -1027,3 +1027,20 @@ def test_failed_gitleaks_rerun_keeps_stored_secret_lines(session, store, ctx):
     for row in findings(session, rev):
         for value in columns(row):
             assert SECRET not in str(value)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "expected"),
+    [
+        (["semgrep", "gitleaks", "ruff"], {"semgrep", "gitleaks", "ruff"}),
+        (["ruff", "eslint", "Semgrep", ""], {"ruff"}),
+        (["eslint"], set()),
+        ([], set()),
+        (["ruff", "ruff"], {"ruff"}),
+    ],
+)
+def test_expected_tool_names_are_the_known_enabled_tools(enabled, expected):
+    from app.review.tools.runner import BUILTIN_ADAPTERS, expected_tool_names
+
+    names = expected_tool_names(Settings(tools_enabled=enabled))
+    assert names == expected and names <= set(BUILTIN_ADAPTERS)

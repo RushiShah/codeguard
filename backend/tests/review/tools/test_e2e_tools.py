@@ -8,6 +8,7 @@ snapshot holds every file those reports point at, with enough lines for each fin
 """
 import json
 import secrets
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -161,7 +162,9 @@ def env(sf, tmp_path, monkeypatch):
             worker.schedule_polls(session)
             session.commit()
         n = 0
-        while worker.run_one(sf, store, make_api, fetcher, settings=settings):
+        # Claim a minute ahead so the review_revision job (due 20 s after ingest) runs too.
+        now = datetime.now(timezone.utc) + timedelta(seconds=60)
+        while worker.run_one(sf, store, make_api, fetcher, now=now, settings=settings):
             n += 1
             assert n < 20
 
@@ -191,7 +194,11 @@ def test_e2e_tools_findings_and_tool_runs(env):
 
     with sf() as s:
         jobs = {j.kind: j for j in s.scalars(sa.select(Job))}
-        assert set(jobs) == {"poll_project", "ingest_revision", "analyze_revision", "run_tools"}
+        # review_revision runs too (conftest stub: no provider, stores nothing).
+        assert set(jobs) == {
+            "poll_project", "ingest_revision", "analyze_revision", "run_tools",
+            "review_revision",
+        }
         assert {j.status for j in jobs.values()} == {"done"}
         rows = list(s.scalars(sa.select(Finding)))
         runs = {t.tool: t for t in s.scalars(sa.select(ToolRun))}

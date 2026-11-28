@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -41,6 +42,19 @@ class Settings(BaseSettings):
     extra_semgrep_rules_dir: str | None = None
     # Relative to backend/.
     rules_dir: str = "rules"
+    # AI review (Plan 2D). Env ANTHROPIC_API_KEY.
+    ai_provider: str = "anthropic"
+    ai_model: str = "claude-opus-5-5"
+    ai_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
+    anthropic_api_key: str | None = None
+    # Shared by adaptive thinking (always on for claude-opus-5-5) and the reply text.
+    ai_max_output_tokens: int = 16000
+    ai_timeout_seconds: int = 300
+    ai_max_retries: int = 1
+    ai_max_input_chars: int = 120_000
+    ai_max_ai_findings: int = 15
+    ai_monthly_token_cap: int = 5_000_000
+    review_wait_seconds: int = 900
     # Accepted Host header values (DNS-rebinding defense). Env ALLOWED_HOSTS is a JSON list.
     allowed_hosts: list[str] = ["127.0.0.1", "localhost"]
     # Serve /docs, /redoc and /openapi.json only when true.

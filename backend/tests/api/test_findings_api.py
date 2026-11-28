@@ -13,6 +13,7 @@ from app.org import get_or_create_default_org
 FINDING_FIELDS = {
     "id", "tool", "rule_id", "severity", "confidence", "source", "title", "description",
     "path", "start_line", "end_line", "snippet", "why", "suggested_fix", "in_diff",
+    "triage", "triage_note",
 }
 TOOL_RUN_FIELDS = {"tool", "status", "duration_ms", "findings_total", "findings_stored", "error"}
 SHA = "a" * 40
@@ -145,7 +146,7 @@ def test_findings_severity_and_tool_filters(api, session):
 
 @pytest.mark.parametrize("query", [
     "severity=bogus", "tool=eslint", "in_diff=yes", "in_diff=", "limit=0", "limit=501",
-    "limit=-1", "offset=-1", "limit=abc",
+    "limit=-1", "offset=-1", "limit=abc", "source=bogus", "source=", "source=AI_SUSPECTED",
 ])
 def test_findings_invalid_params_422(api, session, query):
     rev, _ = seed(session)
