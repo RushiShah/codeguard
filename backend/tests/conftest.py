@@ -70,6 +70,19 @@ def _no_real_tool_containers(monkeypatch):
     monkeypatch.setattr(worker, "run_tools", guarded)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_llm_provider(monkeypatch):
+    """No test reaches a real LLM: the provider factory raises unless a test overrides it
+    (``monkeypatch.setattr(app.review.ai.provider, "get_provider", ...)``). Production code
+    looks the factory up at call time, so patching the module attribute covers it."""
+    from app.review.ai import provider
+
+    def refuse(settings):
+        raise AssertionError("real provider requested in a test")
+
+    monkeypatch.setattr(provider, "get_provider", refuse)
+
+
 @pytest.fixture
 def session(engine):
     conn = engine.connect()
