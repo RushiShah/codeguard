@@ -46,10 +46,29 @@ rules:
     languages: [javascript, typescript]
     patterns:
       - pattern-either:
-          - pattern: $CP.exec($CMD, ...)
-          - pattern: $CP.execSync($CMD, ...)
-          - pattern: exec($CMD, ...)
-          - pattern: execSync($CMD, ...)
+          # Semgrep resolves these through require/import bindings: a variable holding
+          # require("child_process"), `import * as`, destructured and named imports.
+          - pattern: child_process.$EXEC($CMD, ...)
+          - pattern: require("child_process").$EXEC($CMD, ...)
+          # Forms the resolution misses: default import and the node: prefix.
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      $CP = require("child_process");
+                      ...
+                  - pattern-inside: |
+                      $CP = require("node:child_process");
+                      ...
+                  - pattern-inside: |
+                      import * as $CP from "child_process";
+                      ...
+                  - pattern-inside: |
+                      import $CP from "child_process";
+                      ...
+              - pattern: $CP.$EXEC($CMD, ...)
+      - metavariable-regex:
+          metavariable: $EXEC
+          regex: ^(exec|execSync)$
       - metavariable-pattern:
           metavariable: $CMD
           pattern-either:
@@ -57,7 +76,6 @@ rules:
             - pattern: $X + "..."
             - pattern: '"..." + $X + "..."'
             - pattern: '`...${$X}...`'
-      - pattern-not: /.../.exec(...)
     metadata:
       severity: high
       confidence: medium

@@ -83,3 +83,50 @@ def test_rule_fields(rule):
         assert isinstance(meta.get(key), str) and meta[key].strip(), key
     assert meta["severity"] in {"critical", "high", "medium", "low", "info"}
     assert meta["confidence"] in {"high", "medium", "low"}
+
+
+def _rule(rule_id: str) -> dict:
+    [rule] = [r for r in _rules() if r.get("id") == rule_id]
+    return rule
+
+
+def _pattern_strings(node: object, key: str = "pattern") -> list[str]:
+    """Every value of ``key`` anywhere in a rule, stripped."""
+    found: list[str] = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == key and isinstance(v, str):
+                found.append(v.strip())
+            found.extend(_pattern_strings(v, key))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_pattern_strings(item, key))
+    return found
+
+
+def test_child_process_rule_is_bound_to_child_process():
+    # Bare exec(...)/$X.exec(...) also matched RegExp#exec and db.exec (verified live).
+    rule = _rule("codeguard.javascript.child-process-exec-concat")
+    patterns = _pattern_strings(rule)
+    for bare in ("exec($CMD, ...)", "execSync($CMD, ...)", "$CP.exec($CMD, ...)",
+                 "$CP.execSync($CMD, ...)"):
+        assert bare not in patterns
+    assert "child_process.$EXEC($CMD, ...)" in patterns
+    insides = " ".join(_pattern_strings(rule, "pattern-inside"))
+    assert 'require("child_process")' in insides
+    assert 'from "child_process"' in insides
+
+
+def test_sql_rule_excludes_constant_strings():
+    # f"..." also matches an f-string with no {} field (verified live).
+    nots = _pattern_strings(_rule("codeguard.python.sql-string-format"), "pattern-not")
+    assert '$CUR.execute("...", ...)' in nots
+    assert '$CUR.executemany("...", ...)' in nots
+
+
+def test_php_sql_rule_skips_escaped_superglobals():
+    insides = _pattern_strings(
+        _rule("codeguard.php.sql-concat-superglobal"), "pattern-not-inside"
+    )
+    assert "mysqli_real_escape_string(...)" in insides
+    assert "$DB->real_escape_string(...)" in insides

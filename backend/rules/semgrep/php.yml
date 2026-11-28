@@ -61,6 +61,11 @@ rules:
                 - pattern: $_COOKIE
             - pattern-not-inside: intval(...)
             - pattern-not-inside: (int) $X
+            - pattern-not-inside: mysqli_real_escape_string(...)
+            - pattern-not-inside: $DB->real_escape_string(...)
+            - pattern-not-inside: $DB->quote(...)
+            - pattern-not-inside: pg_escape_string(...)
+            - pattern-not-inside: pg_escape_literal(...)
     metadata:
       severity: critical
       confidence: high

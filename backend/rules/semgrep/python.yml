@@ -47,17 +47,22 @@ rules:
     message: SQL passed to execute() is built with string formatting or concatenation.
     severity: ERROR
     languages: [python]
-    pattern-either:
-      - pattern: $CUR.execute("..." % $ARGS, ...)
-      - pattern: $CUR.execute("...".format(...), ...)
-      - pattern: $CUR.execute(f"...", ...)
-      - pattern: $CUR.execute("..." + $X, ...)
-      - pattern: $CUR.execute("..." + $X + "...", ...)
-      - pattern: $CUR.executemany("..." % $ARGS, ...)
-      - pattern: $CUR.executemany("...".format(...), ...)
-      - pattern: $CUR.executemany(f"...", ...)
-      - pattern: $CUR.executemany("..." + $X, ...)
-      - pattern: $CUR.executemany("..." + $X + "...", ...)
+    patterns:
+      - pattern-either:
+          - pattern: $CUR.execute("..." % $ARGS, ...)
+          - pattern: $CUR.execute("...".format(...), ...)
+          - pattern: $CUR.execute(f"...", ...)
+          - pattern: $CUR.execute("..." + $X, ...)
+          - pattern: $CUR.execute("..." + $X + "...", ...)
+          - pattern: $CUR.executemany("..." % $ARGS, ...)
+          - pattern: $CUR.executemany("...".format(...), ...)
+          - pattern: $CUR.executemany(f"...", ...)
+          - pattern: $CUR.executemany("..." + $X, ...)
+          - pattern: $CUR.executemany("..." + $X + "...", ...)
+      # f"..." also matches an f-string with no {} field; "..." matches exactly those
+      # constant strings (and plain literals) but not f-strings that interpolate.
+      - pattern-not: $CUR.execute("...", ...)
+      - pattern-not: $CUR.executemany("...", ...)
     metadata:
       severity: high
       confidence: medium
