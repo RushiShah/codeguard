@@ -593,7 +593,9 @@ Anthropic may still bill part of it.
 **Live test (opt-in).** `tests/review/ai/test_live_ai.py` calls the real API with your key.
 It is skipped by default. Run it with `CG_LIVE_AI=1 .venv/Scripts/python -W error -m pytest
 -q tests/review/ai/test_live_ai.py`, with `ANTHROPIC_API_KEY` set in `backend/.env`. It
-spends a small number of real tokens.
+spends a small number of real tokens. The last test makes one real request with a
+deliberately invalid key to check the 401 mapping: it needs network but no valid key, and runs
+without `ANTHROPIC_API_KEY`.
 
 **Known limits**
 
