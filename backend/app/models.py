@@ -284,12 +284,57 @@ class LlmUsage(_Common, Base):
     status: Mapped[str] = mapped_column(String(16))
 
 
+class ReviewDraft(_Common, Base):
+    __tablename__ = "review_drafts"
+    __table_args__ = (UniqueConstraint("revision_id", name="uq_review_drafts_revision_id"),)
+
+    revision_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("pull_request_revisions.id"), index=True
+    )
+    body: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+    # sha256 of the default text the draft started from.
+    seeded_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class PostedComment(_Common, Base):
+    __tablename__ = "posted_comments"
+    __table_args__ = (
+        UniqueConstraint(
+            "pull_request_id", "kind", "dedupe_key", name="uq_posted_comments_pr_kind_key"
+        ),
+        CheckConstraint("kind in ('summary','inline')", name="ck_posted_comments_kind"),
+        CheckConstraint(
+            "status in ('posted','failed','skipped')", name="ck_posted_comments_status"
+        ),
+    )
+
+    pull_request_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("pull_requests.id"), index=True
+    )
+    revision_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("pull_request_revisions.id"), nullable=True, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(16))
+    dedupe_key: Mapped[str] = mapped_column(String(128))
+    github_comment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    line: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    body_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16))
+    # A fixed category string only, never free text.
+    error: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class Job(_Common, Base):
     __tablename__ = "jobs"
     __table_args__ = (
         CheckConstraint(
             "kind in ('poll_project','ingest_revision','analyze_revision','run_tools',"
-            "'review_revision')",
+            "'review_revision','post_review')",
             name="ck_jobs_kind",
         ),
         CheckConstraint("status in ('queued','running','done','failed')", name="ck_jobs_status"),
