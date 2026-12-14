@@ -1,10 +1,12 @@
+import hashlib
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import case, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.projects import ProjectOut, _get_project
@@ -19,10 +21,12 @@ from app.models import (
     PullRequestRevision,
     Review,
     RevisionAnalysis,
+    ReviewDraft,
     ToolRun,
 )
 from app.org import get_or_create_default_org
 from app.review.jobs import enqueue
+from app.review.post.render import build_preview, default_draft_text
 from app.review.tools.normalize import SEVERITIES
 from app.review.tools.runner import BUILTIN_ADAPTERS
 
@@ -418,3 +422,162 @@ def list_revision_tool_runs(
         .order_by(ToolRun.tool)
     )
     return [ToolRunOut.model_validate(r) for r in rows]
+
+
+DRAFT_MAX_CHARS = 20000
+MAX_INLINE_IDS = 100
+
+
+class DraftIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    body: str
+
+    @field_validator("body")
+    @classmethod
+    def _check(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("body must not be empty")
+        if len(v) > DRAFT_MAX_CHARS:
+            raise ValueError(f"body must be at most {DRAFT_MAX_CHARS} characters")
+        if "\x00" in v:
+            raise ValueError("body must not contain NUL characters")
+        return v
+
+
+class DraftOut(BaseModel):
+    body: str
+    is_default: bool
+    updated_at: datetime | None
+
+
+class InlineOut(BaseModel):
+    finding_id: uuid.UUID
+    path: str
+    line: int
+    severity: str
+    title: str
+    body: str
+    eligible: bool
+    selected: bool
+    reason: str | None
+
+
+class PreviewOut(BaseModel):
+    summary_body: str
+    inline: list[InlineOut]
+    preview_hash: str
+    write_enabled: bool
+    head_sha: str
+    warnings: list[str]
+
+
+def _review_for(session: Session, rev: PullRequestRevision) -> Review:
+    review = session.scalars(
+        select(Review).where(
+            Review.revision_id == rev.id, Review.organization_id == rev.organization_id
+        )
+    ).first()
+    if review is None:
+        raise HTTPException(status_code=404, detail="no review yet")
+    return review
+
+
+def _draft_for(session: Session, rev: PullRequestRevision) -> ReviewDraft | None:
+    return session.scalars(
+        select(ReviewDraft).where(
+            ReviewDraft.revision_id == rev.id,
+            ReviewDraft.organization_id == rev.organization_id,
+        )
+    ).first()
+
+
+def _default_text(session: Session, rev: PullRequestRevision, review: Review) -> str:
+    findings = list(session.scalars(
+        select(Finding).where(
+            Finding.revision_id == rev.id,
+            Finding.organization_id == rev.organization_id,
+            Finding.in_diff.is_(True),
+        )
+    ))
+    return default_draft_text(review, findings)
+
+
+@router.get("/revisions/{revision_id}/review/draft", response_model=DraftOut)
+def get_review_draft(
+    revision_id: uuid.UUID, session: Session = Depends(get_session)
+) -> DraftOut:
+    """The saved draft, else the default text (shown raw: it is what the owner edits).
+    404 "revision not found" / "no review yet"."""
+    rev = _org_revision(session, revision_id)
+    review = _review_for(session, rev)
+    draft = _draft_for(session, rev)
+    if draft is not None:
+        return DraftOut(body=draft.body, is_default=False, updated_at=draft.updated_at)
+    return DraftOut(body=_default_text(session, rev, review), is_default=True, updated_at=None)
+
+
+@router.put("/revisions/{revision_id}/review/draft", response_model=DraftOut)
+def put_review_draft(
+    revision_id: uuid.UUID, body: DraftIn, session: Session = Depends(get_session)
+) -> DraftOut:
+    """Save the owner's edited draft (stripped). The first save records the hash of the
+    default text it started from; later saves keep it."""
+    rev = _org_revision(session, revision_id)
+    review = _review_for(session, rev)
+    try:
+        now = datetime.now(timezone.utc)
+        draft = _draft_for(session, rev)
+        if draft is None:
+            seeded = hashlib.sha256(
+                _default_text(session, rev, review).encode("utf-8", "surrogatepass")
+            ).hexdigest()
+            try:
+                with session.begin_nested():
+                    draft = ReviewDraft(
+                        organization_id=rev.organization_id, revision_id=rev.id,
+                        body=body.body, updated_at=now, seeded_hash=seeded,
+                    )
+                    session.add(draft)
+            except IntegrityError:
+                # A concurrent first save won the race: replace its body instead.
+                draft = _draft_for(session, rev)
+                if draft is None:
+                    raise
+                draft.body = body.body
+                draft.updated_at = now
+        else:
+            draft.body = body.body
+            draft.updated_at = now
+        session.commit()
+    except BaseException:
+        session.rollback()
+        raise
+    return DraftOut(body=draft.body, is_default=False, updated_at=draft.updated_at)
+
+
+@router.get("/revisions/{revision_id}/review/preview", response_model=PreviewOut)
+def get_review_preview(
+    revision_id: uuid.UUID,
+    inline: list[uuid.UUID] = Query(default=[], max_length=MAX_INLINE_IDS),
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> PreviewOut:
+    """What would be posted, rendered from stored rows. Pure read: no writes, no GitHub.
+    404 "revision not found" / "no review yet"."""
+    rev = _org_revision(session, revision_id)
+    _review_for(session, rev)
+    preview = build_preview(session, rev, settings, inline_ids=set(inline))
+    return PreviewOut(
+        summary_body=preview.summary_body,
+        inline=[InlineOut(
+            finding_id=c.finding_id, path=c.path, line=c.line, severity=c.severity,
+            title=c.title, body=c.body, eligible=c.eligible, selected=c.selected,
+            reason=c.reason,
+        ) for c in preview.inline],
+        preview_hash=preview.hash,
+        write_enabled=settings.github_write_enabled,
+        head_sha=rev.head_sha,
+        warnings=preview.warnings,
+    )
