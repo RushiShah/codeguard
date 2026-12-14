@@ -1,6 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -57,8 +58,9 @@ class Settings(BaseSettings):
     review_wait_seconds: int = 900
     # Posting approved reviews to GitHub (Plan 3A). Off until the owner turns it on.
     github_write_enabled: bool = False
-    post_max_inline: int = 20
-    summary_max_chars: int = 60000
+    # A review holds at most 50 inline comments; GitHub caps a comment body at 65,536.
+    post_max_inline: int = Field(20, ge=1, le=50)
+    summary_max_chars: int = Field(60000, ge=1000, le=65000)
     # Accepted Host header values (DNS-rebinding defense). Env ALLOWED_HOSTS is a JSON list.
     allowed_hosts: list[str] = ["127.0.0.1", "localhost"]
     # Serve /docs, /redoc and /openapi.json only when true.

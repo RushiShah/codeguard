@@ -118,7 +118,10 @@ def _no_real_github_writes(monkeypatch):
 
     To test the real write methods against a fake transport, a test opts out explicitly by
     requesting the ``real_github_writes`` fixture (or ``pytest.mark.usefixtures`` on a
-    module). The opt-out lasts for that one test only: monkeypatch undoes it afterwards."""
+    module). The opt-out lasts for that one test only: monkeypatch undoes it afterwards.
+
+    Below ``_send``, the shared ``_request`` is wrapped too: any HTTP method other than GET
+    raises the same ``AssertionError``, so a future write that skips ``_send`` is caught."""
     from app.review.github_api import GitHubApi
 
     def refuse(*args, **kwargs):
@@ -126,6 +129,15 @@ def _no_real_github_writes(monkeypatch):
 
     for name in GITHUB_WRITE_METHODS:
         monkeypatch.setattr(GitHubApi, name, refuse)
+
+    real_request = _ORIGINAL_GITHUB_REQUEST
+
+    def get_only(self, method, *args, **kwargs):
+        if method != "GET":
+            refuse()
+        return real_request(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(GitHubApi, "_request", get_only)
 
 
 @pytest.fixture
@@ -136,16 +148,17 @@ def real_github_writes(_no_real_github_writes, monkeypatch):
 
     for name in GITHUB_WRITE_METHODS:
         monkeypatch.setattr(GitHubApi, name, _ORIGINAL_GITHUB_WRITES[name])
+    monkeypatch.setattr(GitHubApi, "_request", _ORIGINAL_GITHUB_REQUEST)
 
 
-def _capture_github_writes() -> dict:
+def _capture_github_writes() -> tuple[dict, object]:
     from app.review.github_api import GitHubApi
 
-    return {name: vars(GitHubApi)[name] for name in GITHUB_WRITE_METHODS}
+    return {name: vars(GitHubApi)[name] for name in GITHUB_WRITE_METHODS}, vars(GitHubApi)["_request"]
 
 
 # Captured at conftest import, before any fixture patches the class.
-_ORIGINAL_GITHUB_WRITES = _capture_github_writes()
+_ORIGINAL_GITHUB_WRITES, _ORIGINAL_GITHUB_REQUEST = _capture_github_writes()
 
 
 @pytest.fixture

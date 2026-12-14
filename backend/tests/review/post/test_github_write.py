@@ -130,6 +130,25 @@ def test_plan3a_settings_defaults():
     assert s.summary_max_chars == 60000
 
 
+@pytest.mark.parametrize("field,ok,bad", [
+    ("post_max_inline", (1, 50), (0, 51, -1)),
+    ("summary_max_chars", (1000, 65000), (999, 65001, 0)),
+])
+def test_plan3a_settings_bounds(field, ok, bad, monkeypatch):
+    from pydantic import ValidationError
+
+    for v in ok:
+        assert getattr(Settings(_env_file=None, **{field: v}), field) == v
+    for v in bad:
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, **{field: v})
+        monkeypatch.setenv(field.upper(), str(v))
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None)
+    monkeypatch.setenv(field.upper(), str(ok[1]))
+    assert getattr(Settings(_env_file=None), field) == ok[1]
+
+
 # ---- exceptions ----
 
 
@@ -366,17 +385,21 @@ def test_list_issue_comments_bad_link_and_shape():
 # ---- status mapping ----
 
 STATUS_TABLE = [
-    (R(401), GitHubAuthError),
-    (R(403), GitHubPermissionDenied),
-    (R(403, headers={"x-ratelimit-remaining": "0"}), GitHubRateLimited),
-    (R(403, headers={"retry-after": "60"}), GitHubRateLimited),
-    (R(429), GitHubRateLimited),
-    (R(404), GitHubNotFound),
-    (R(422, json={"message": "Validation Failed", "errors": [{"field": "line"}]}), GitHubRejected),
-    (R(500), GitHubUnavailable),
-    (R(502), GitHubUnavailable),
-    (R(301, headers={"location": "https://evil.example/"}), GitHubUnavailable),
-    (R(201, content=b"not json"), GitHubUnavailable),
+    (lambda: R(401), GitHubAuthError),
+    (lambda: R(403), GitHubPermissionDenied),
+    (lambda: R(403, headers={"x-ratelimit-remaining": "0"}), GitHubRateLimited),
+    (lambda: R(403, headers={"retry-after": "60"}), GitHubRateLimited),
+    (lambda: R(429), GitHubRateLimited),
+    # Secondary rate limit without rate-limit headers: classified from the body.
+    (lambda: R(403, json={"message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}), GitHubRateLimited),
+    (lambda: R(403, json={"message": "You have triggered an abuse detection mechanism."}), GitHubRateLimited),
+    (lambda: R(403, json={"message": "Resource not accessible by integration"}), GitHubPermissionDenied),
+    (lambda: R(404), GitHubNotFound),
+    (lambda: R(422, json={"message": "Validation Failed", "errors": [{"field": "line"}]}), GitHubRejected),
+    (lambda: R(500), GitHubUnavailable),
+    (lambda: R(502), GitHubUnavailable),
+    (lambda: R(301, headers={"location": "https://evil.example/"}), GitHubUnavailable),
+    (lambda: R(201, content=b"not json"), GitHubUnavailable),
 ]
 
 
@@ -389,9 +412,10 @@ def write_calls(a):
     }
 
 
-@pytest.mark.parametrize("resp,exc", STATUS_TABLE)
-def test_write_status_mapping(resp, exc):
-    for name, call in write_calls(api(Recorder(lambda r: resp))).items():
+@pytest.mark.parametrize("make,exc", STATUS_TABLE)
+def test_write_status_mapping(make, exc):
+    # A fresh response per request: a 403 body may be read once to classify it.
+    for name, call in write_calls(api(Recorder(lambda r: make()))).items():
         with pytest.raises(exc) as ei:
             call()
         assert type(ei.value) is exc, name
@@ -408,6 +432,71 @@ def test_403_text_says_write_permission_missing():
     with pytest.raises(GitHubPermissionDenied) as ei:
         api(Recorder(R(403))).create_issue_comment("o/r", 7, "b")
     assert "write permission missing" in str(ei.value)
+
+
+class CountingStream(httpx.SyncByteStream):
+    """Yields ``chunks`` and records how many bytes were handed out."""
+
+    def __init__(self, chunks, fail_after=None, request=None):
+        self.chunks = chunks
+        self.sent = 0
+        self.fail_after = fail_after
+        self.request = request
+
+    def __iter__(self):
+        for i, c in enumerate(self.chunks):
+            if self.fail_after is not None and i == self.fail_after:
+                raise httpx.ReadError("cut " + TOKEN, request=self.request)
+            self.sent += len(c)
+            yield c
+
+
+def test_secondary_rate_limit_text_matches_case_insensitively():
+    resp = R(403, content=b'{"message": "API RATE LIMIT exceeded"}')
+    with pytest.raises(GitHubRateLimited) as ei:
+        api(Recorder(resp)).create_issue_comment("o/r", 7, "b")
+    assert str(ei.value) == "GitHub rate limit hit (403)"
+    assert ei.value.__context__ is None and ei.value.__cause__ is None
+
+
+def test_403_body_read_is_bounded():
+    # The marker sits past the first 4 KiB: not seen, so a plain permission error.
+    late = R(403, content=b"x" * 5000 + b"secondary rate limit")
+    with pytest.raises(GitHubPermissionDenied):
+        api(Recorder(late)).create_issue_comment("o/r", 7, "b")
+    stream = CountingStream([b"y" * 1024] * 64)
+    huge = httpx.Response(403, stream=stream)
+    with pytest.raises(GitHubPermissionDenied):
+        api(Recorder(huge)).create_issue_comment("o/r", 7, "b")
+    assert stream.sent <= 5 * 1024
+
+
+def test_403_body_stream_error_falls_back_to_permission_denied():
+    def h(r):
+        return httpx.Response(403, stream=CountingStream([b"{", b"rate limit"], fail_after=1, request=r))
+
+    with pytest.raises(GitHubPermissionDenied) as ei:
+        api(Recorder(h)).create_issue_comment("o/r", 7, "b")
+    assert str(ei.value) == "GitHub denied the write: write permission missing (403)"
+    assert ei.value.__context__ is None and ei.value.__cause__ is None
+    for e in chain(ei.value):
+        assert TOKEN not in str(e) and TOKEN not in repr(e)
+
+
+def test_403_exception_never_carries_the_body():
+    body = b'{"message": "secondary rate limit BODY-MARKER"}'
+    with pytest.raises(GitHubRateLimited) as ei:
+        api(Recorder(R(403, content=body))).create_issue_comment("o/r", 7, "b")
+    assert "BODY-MARKER" not in str(ei.value) and "BODY-MARKER" not in repr(ei.value.args)
+    assert vars(ei.value) == {}
+
+
+@pytest.mark.parametrize("url", ["https://evil.example/x", "evil.example/x", "//evil.example/x", "", None])
+def test_send_refuses_non_relative_urls(url):
+    rec = Recorder(js(ISSUE_COMMENT_CREATED, status=201))
+    with pytest.raises(ValueError):
+        api(rec)._send("POST", url, {"body": "b"})
+    assert rec.requests == []
 
 
 def test_422_text_is_fixed_not_the_body():
@@ -459,6 +548,8 @@ LEAK_CASES = {
     "401": lambda r: R(401),
     "403": lambda r: R(403),
     "422": lambda r: R(422, json={"message": TOKEN}),
+    "403-secondary": lambda r: R(403, json={"message": "secondary rate limit " + TOKEN}),
+    "403-body": lambda r: R(403, json={"message": "denied " + TOKEN}),
     "429": lambda r: R(429),
     "404": lambda r: R(404),
     "500": lambda r: R(500, content=TOKEN.encode()),

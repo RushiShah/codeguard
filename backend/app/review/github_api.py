@@ -73,6 +73,8 @@ _MAX_REVIEW_COMMENTS = 50
 # A review holds at most 50 comments, so one page of 100 is enough; one more is slack.
 _MAX_REVIEW_COMMENT_PAGES = 2
 _MAX_LOGIN = 100
+# How much of a write 403's body is read to tell a secondary rate limit from a denial.
+_SNIFF_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -249,6 +251,22 @@ def _positive_id(value: object) -> int | None:
     return None
 
 
+def _secondary_rate_limited(resp: httpx.Response) -> bool:
+    """True if a header-less 403 is GitHub's secondary rate limit, judged from the first
+    ``_SNIFF_BYTES`` of the body. Only this boolean is kept: the bytes are never stored,
+    logged or put in an exception. A stream error while reading means "not rate limited"."""
+    buf = bytearray()
+    try:
+        for chunk in resp.iter_raw():
+            buf += chunk[: _SNIFF_BYTES - len(buf)]
+            if len(buf) >= _SNIFF_BYTES:
+                break
+    except (httpx.HTTPError, httpx.StreamError):
+        return False
+    head = bytes(buf).lower()
+    return b"rate limit" in head or b"abuse" in head
+
+
 def _raise_for_write_status(resp: httpx.Response) -> None:
     code = resp.status_code
     if 200 <= code < 300:
@@ -256,6 +274,8 @@ def _raise_for_write_status(resp: httpx.Response) -> None:
     if code == 401:
         raise GitHubAuthError("GitHub rejected the credentials (401)")
     if code == 429 or (code == 403 and _rate_limited(resp)):
+        raise GitHubRateLimited(f"GitHub rate limit hit ({code})")
+    if code == 403 and _secondary_rate_limited(resp):
         raise GitHubRateLimited(f"GitHub rate limit hit ({code})")
     if code == 403:
         raise GitHubPermissionDenied("GitHub denied the write: write permission missing (403)")
@@ -307,7 +327,14 @@ class GitHubApi:
         Same transport rules as reads (api.github.com only, no redirects, size-capped,
         identity encoding); statuses map through ``_raise_for_write_status``.
         """
-        if method not in ("POST", "PATCH") or not isinstance(json_body, dict):
+        # A path relative to api.github.com only, so the token can never go to another host.
+        if (
+            method not in ("POST", "PATCH")
+            or not isinstance(json_body, dict)
+            or not isinstance(url, str)
+            or not url.startswith("/")
+            or url.startswith("//")
+        ):
             raise ValueError("invalid write request")
         _, _, data = self._request(method, url, json_body=json_body, check=_raise_for_write_status)
         return data
@@ -517,7 +544,9 @@ class GitHubApi:
 
         ``POST /repos/{repo}/pulls/{number}/reviews`` answers with the review object, which
         does not list its comments, so the ids come from a follow-up
-        ``GET /repos/{repo}/pulls/{number}/reviews/{review_id}/comments`` (in GitHub's order).
+        ``GET /repos/{repo}/pulls/{number}/reviews/{review_id}/comments``. The ids come in
+        GitHub's order, not necessarily the order of ``comments``: callers must not match
+        them to the input by index.
 
         Ruling: once the POST succeeded the review exists, so a follow-up that fails (any
         GitHub error, bad shape, bad Link), or a review response without a usable ``id``,
