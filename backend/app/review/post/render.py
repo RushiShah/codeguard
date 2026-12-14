@@ -38,7 +38,13 @@ _BS = chr(92)
 _NL = chr(10)
 _ZWSP = chr(0x200B)
 _MARKER_TEXT = "codeguard:"
-_MENTION = re.compile(r"(?<![A-Za-z0-9_])@(?=[A-Za-z0-9_])")
+# A mention (``@name``, ``@org/team``), or a commit autolink (``owner/repo@<sha>``): any
+# ``@`` followed by 7 or more hex characters, whatever precedes it.
+_MENTION = re.compile(r"(?<![A-Za-z0-9_])@(?=[A-Za-z0-9_])|@(?=[0-9A-Fa-f]{7})")
+# An issue/PR cross reference (``#123``, ``owner/repo#123``).
+_ISSUE_REF = re.compile("#(?=[0-9])")
+_APPROVAL = re.compile(
+    _BS + "b(lgtm|approved|safe to merge|ready to merge)" + _BS + "b", re.IGNORECASE)
 _BREAKS = re.compile("[" + chr(13) + chr(10) + chr(9) + "]+")
 # Any run of backslashes before a pipe collapses to exactly one: cmark-gfm pairs
 # backslashes, so a user backslash could otherwise unescape our pipe escape.
@@ -80,6 +86,7 @@ OVER_LIMIT = "over limit"
 WARN_UNKNOWN_ID = "unknown inline id ignored"
 WARN_LIMIT = "inline limit applied"
 WARN_NO_DRAFT = "no draft saved, using default text"
+WARN_APPROVAL = "ai text contains approval wording"
 
 
 @dataclass(frozen=True)
@@ -131,11 +138,36 @@ def neutralise(text: str) -> str:
     s = s.replace("<", "&lt;")
     s = s.replace("![", "!" + _BS + "[")
     s = _MENTION.sub("@" + _ZWSP, s)
+    s = _ISSUE_REF.sub("#" + _ZWSP, s)
     return s.strip()
 
 
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _u16(text: str) -> int:
+    """Length in UTF-16 code units, the unit GitHub's body limits may count in."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _clip16(text: str, limit: int) -> str:
+    """Clip to at most ``limit`` UTF-16 code units, ending in an ellipsis when cut."""
+    if _u16(text) <= limit:
+        return text
+    used = 0
+    for k, ch in enumerate(text):
+        used += 2 if ord(ch) > 0xFFFF else 1
+        if used > limit - 1:
+            return text[:k].rstrip() + "…"
+    return text
+
+
+def _quote(text: str) -> str:
+    """Render multi-line untrusted Markdown as a blockquote. Fences, headings, setext
+    underlines and lists stay inside the quote, which the following blank line closes.
+    ``splitlines`` also splits on a bare CR, which Markdown treats as a line ending."""
+    return _NL.join("> " + ln if ln.strip() else ">" for ln in text.splitlines())
 
 
 def _line(text: object, limit: int) -> str:
@@ -145,7 +177,10 @@ def _line(text: object, limit: int) -> str:
 
 def cell(text: object, limit: int) -> str:
     """Neutralised Markdown table cell: one line, pipes escaped, clipped."""
-    return _clip(_PIPE.sub(_BS + _BS + "|", _BREAKS.sub(" ", neutralise(text))), limit)
+    # Clip before escaping (the escape regex is linear only on bounded input), then
+    # again, since escaping can lengthen the text.
+    short = _clip(_BREAKS.sub(" ", neutralise(text)), limit)
+    return _clip(_PIPE.sub(_BS + _BS + "|", short), limit)
 
 
 # --- shared helpers ---------------------------------------------------------------------
@@ -162,6 +197,11 @@ def _order(f: Finding) -> tuple:
 
 def _in_diff(findings: Sequence[Finding], source: str) -> list[Finding]:
     return sorted((f for f in findings if f.in_diff and f.source == source), key=_order)
+
+
+def _one(value: object) -> str:
+    """Every whitespace run (newlines included) collapsed to one space."""
+    return " ".join(str(value).split())
 
 
 def _more(n: int) -> str:
@@ -181,9 +221,7 @@ def default_draft_text(review: Review, findings: Sequence[Finding]) -> str:
     if not tool:
         return NO_BLOCKING_TEXT
     bullets = [
-        "- {}:{} — {} ({})".format(
-            f.path, f.start_line, " ".join(str(f.title).split()), f.rule_id
-        )
+        "- {}:{} — {} ({})".format(_one(f.path), f.start_line, _one(f.title), _one(f.rule_id))
         for f in tool[:MAX_DRAFT_BULLETS]
     ]
     text = DRAFT_INTRO + _NL + _NL + _NL.join(bullets)
@@ -230,16 +268,18 @@ def render_summary(
     head_sha: str,
     max_chars: int,
 ) -> str:
-    """The summary comment. ``draft_body`` None means no draft: the default text is used.
+    """The summary comment. ``draft_body`` None (or blank after neutralising) means no
+    draft: the default text is used. The draft is rendered as a blockquote.
 
-    At most ``max_chars`` characters: AI bullets are dropped first, then table rows, then
-    reasons; the draft is truncated only when it alone does not fit. The heading, the
-    draft, the marker and the footer are always present."""
+    At most ``max_chars`` UTF-16 code units: AI bullets are dropped first, then table
+    rows, then reasons; the draft is truncated only when it alone does not fit. The
+    heading, the draft, the marker and the footer are always present."""
     words = RECOMMENDATION_WORDS.get(review.recommendation, RECOMMENDATION_WORDS[
         "review_carefully"])
     reasons = _reasons(review.recommendation_reasons)
-    text = draft_body if draft_body is not None else default_draft_text(review, findings)
-    draft = neutralise(text)
+    draft = neutralise(draft_body) if draft_body is not None else ""
+    if not draft:
+        draft = neutralise(default_draft_text(review, findings))
     rows = [_row(f) for f in _in_diff(findings, "tool_confirmed")]
     ai = [_ai_bullet(f) for f in _in_diff(findings, "ai_suspected")]
     marker = f"<!-- codeguard:summary pr={int(number)} -->"
@@ -281,15 +321,25 @@ def render_summary(
 
     counts = [min(len(reasons), MAX_REASONS), min(len(rows), MAX_TABLE_ROWS),
               min(len(ai), MAX_AI_BULLETS)]
-    out = assemble(*counts, draft)
+    quoted = _quote(draft)
+    out = assemble(*counts, quoted)
     for i in (2, 1, 0):  # lowest priority first: AI list, table rows, reasons
-        while len(out) > max_chars and counts[i] > 0:
+        while _u16(out) > max_chars and counts[i] > 0:
             counts[i] -= 1
-            out = assemble(*counts, draft)
-    if len(out) > max_chars:
-        base = len(assemble(*counts, ""))
-        room = max(max_chars - base - 4 * len(_NL) - len(TRUNCATED), 0)
-        out = assemble(*counts, draft[:room].rstrip() + _NL + _NL + TRUNCATED)
+            out = assemble(*counts, quoted)
+    if _u16(out) > max_chars:
+        # Longest draft prefix whose quoted, marked rendering fits (binary search).
+        def cut(k: int) -> str:
+            return assemble(*counts, _quote(draft[:k].rstrip() + _NL + _NL + TRUNCATED))
+
+        lo, hi = 0, len(draft)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _u16(cut(mid)) <= max_chars:
+                lo = mid
+            else:
+                hi = mid - 1
+        out = cut(lo)
     return out
 
 
@@ -308,7 +358,11 @@ def _ranges(raw: object) -> list[tuple[int, int]]:
 
 
 def _fingerprint(value: object) -> str:
-    return "".join(c for c in str(value) if c.isascii() and c.isalnum())[:16]
+    kept = "".join(c for c in str(value) if c.isascii() and c.isalnum())[:16]
+    if kept:
+        return kept
+    raw = str(value).encode("utf-8", "surrogatepass")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def _inline_body(f: Finding) -> str:
@@ -320,12 +374,13 @@ def _inline_body(f: Finding) -> str:
     why = f.why if isinstance(f.why, str) and f.why.strip() else f.description
     detail = _clip(neutralise(why), WHY_MAX)
     if detail:
-        parts.append(detail)
+        parts.append(_quote(detail))
     if isinstance(f.suggested_fix, str) and f.suggested_fix.strip():
-        parts.append(_clip(neutralise("Suggested fix: " + f.suggested_fix), FIX_MAX))
+        parts.append(_quote(_clip(neutralise("Suggested fix: " + f.suggested_fix), FIX_MAX)))
     marker = f"<!-- codeguard:finding fp={_fingerprint(f.fingerprint)} -->"
     body = (_NL + _NL).join(p for p in parts if p)
-    body = _clip(body, INLINE_BODY_MAX - len(marker) - 2)
+    # A clipped prefix of quoted lines is still quoted lines.
+    body = _clip16(body, INLINE_BODY_MAX - _u16(marker) - 2)
     return body + _NL + _NL + marker
 
 
@@ -427,12 +482,16 @@ def build_preview(
     ):
         ranges.setdefault(path, []).extend(raw if isinstance(raw, list) else [])
 
+    body = draft.body if draft is not None and neutralise(draft.body) else None
     summary_body = render_summary(
-        review, draft.body if draft is not None else None, findings, number=number,
+        review, body, findings, number=number,
         head_sha=revision.head_sha, max_chars=settings.summary_max_chars,
     )
     inline, warnings = inline_candidates(
         findings, ranges, max_inline=settings.post_max_inline, inline_ids=inline_ids)
-    if draft is None:
+    if body is None:
         warnings.append(WARN_NO_DRAFT)
+    effective = body if body is not None else default_draft_text(review, findings)
+    if _APPROVAL.search(neutralise(effective)):
+        warnings.append(WARN_APPROVAL)
     return Preview(summary_body, inline, preview_hash(summary_body, inline), warnings)
