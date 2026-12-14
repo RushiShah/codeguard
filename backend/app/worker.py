@@ -11,6 +11,7 @@ Logs are one line per job (kind, id, outcome). Error text stored on a job is a f
 category string or the exception class name, never exception text, tracebacks or the token.
 """
 import logging
+import re
 import signal
 import threading
 import uuid
@@ -20,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import select
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings, get_settings
@@ -35,10 +37,15 @@ from app.ingestion.github_source import (
 from app.ingestion.store import LocalSnapshotStore, SnapshotStore
 from app.models import Job, Project, PullRequest, PullRequestRevision
 from app.review.analyze import analyze_revision
-from app.review.github_api import GitHubApi
+from app.review.github_api import (
+    GitHubApi,
+    GitHubPermissionDenied,
+    GitHubRejected,
+)
 from app.review.ingest import ingest_revision
 from app.review.jobs import claim_next, complete, enqueue, fail
 from app.review.poller import poll_project
+from app.review.post.poster import REFUSAL_MESSAGES, PostRefused, post_review
 from app.review.reviewer import missing_review_inputs, review_revision
 from app.review.tools.runner import run_tools
 
@@ -69,6 +76,10 @@ class _TokenNotConfigured(Exception):
 
 
 class _UnknownKind(Exception):
+    pass
+
+
+class _BadPayload(Exception):
     pass
 
 
@@ -291,19 +302,85 @@ def _handle_review(session, claim, store, make_api, fetcher, token, settings):
     return None  # creates no snapshot
 
 
+MAX_POST_IDS = 100
+_HASH_RE = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def _strict_uuid(value: object) -> uuid.UUID:
+    if not isinstance(value, str):
+        raise _BadPayload()
+    try:
+        return uuid.UUID(value)
+    except ValueError:
+        raise _BadPayload() from None
+
+
+def _post_payload(payload: dict) -> tuple[uuid.UUID, str, list[uuid.UUID]]:
+    """(revision id, approved preview hash, inline finding ids); _BadPayload otherwise."""
+    rid = _strict_uuid(payload.get("revision_id"))
+    approved = payload.get("preview_hash")
+    if not isinstance(approved, str) or not _HASH_RE.fullmatch(approved):
+        raise _BadPayload()
+    ids = payload.get("inline_ids")
+    if not isinstance(ids, list) or len(ids) > MAX_POST_IDS:
+        raise _BadPayload()
+    return rid, approved, [_strict_uuid(i) for i in ids]
+
+
+def _handle_post(session, claim, store, make_api, fetcher, token, settings):
+    """Post the approved preview of a revision to its pull request (post_review). Every
+    refusal and every GitHub error propagates and is classified by _classify_post; the
+    revision is never changed. post_review is looked up at call time (tests replace it)."""
+    rid, approved, ids = _post_payload(claim.payload)
+    revision = session.get(PullRequestRevision, rid)
+    if revision is None:
+        raise LookupError("revision")
+    _with_api(
+        make_api,
+        token,
+        lambda api: post_review(
+            session, revision, api, settings, approved_hash=approved, inline_ids=ids
+        ),
+    )
+    return None  # creates no snapshot
+
+
 _HANDLERS = {
     "poll_project": _handle_poll,
     "ingest_revision": _handle_ingest,
     "analyze_revision": _handle_analyze,
     "run_tools": _handle_tools,
     "review_revision": _handle_review,
+    "post_review": _handle_post,
 }
 
 
 # ---- failure classification ----
 
-def _classify(exc: Exception) -> tuple[str, str, bool]:
+def _classify_post(exc: Exception) -> tuple[str, str, bool] | None:
+    """The post_review job's own classification (None: fall back to _classify). A refusal
+    or a permanent GitHub answer fails the job for good; rate limits and outages retry."""
+    if isinstance(exc, PostRefused):
+        return REFUSAL_MESSAGES[exc.category], "", True
+    if isinstance(exc, _BadPayload):
+        return "bad payload", "", True
+    if isinstance(exc, GitHubPermissionDenied):
+        return "github: write permission missing", "", True
+    if isinstance(exc, (GitHubRejected, ValueError)):
+        return "github: rejected", "", True
+    if isinstance(exc, GitHubNotFound):
+        return "github: not found", "", True
+    if isinstance(exc, (LookupError, NoResultFound)):
+        return "not found", "", True
+    return None
+
+
+def _classify(exc: Exception, kind: str | None = None) -> tuple[str, str, bool]:
     """Return (job error, revision error, final) using fixed strings only."""
+    if kind == "post_review":
+        post = _classify_post(exc)
+        if post is not None:
+            return post
     if isinstance(exc, GitHubAuthError):
         return "github: authentication failed", "github: authentication failed", True
     if isinstance(exc, _TokenNotConfigured):
@@ -362,7 +439,7 @@ def _back_off_poll(session: Session, claim: _Claim, exc: Exception, now: datetim
 def _record_failure(
     session_factory, claim: _Claim, exc: Exception, now: datetime | None = None
 ) -> str:
-    job_error, revision_error, final = _classify(exc)
+    job_error, revision_error, final = _classify(exc, claim.kind)
     with session_factory() as session:
         try:
             job = _lock_lease(session, claim)
@@ -453,6 +530,12 @@ def _configure_logging() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
+def _announce(settings: Settings) -> None:
+    """One start-up line when posting to GitHub is switched on (no secrets)."""
+    if settings.github_write_enabled:
+        log.info("GitHub posting is ENABLED")
+
+
 def main() -> int:
     _configure_logging()
     settings = get_settings()
@@ -467,6 +550,7 @@ def main() -> int:
         signal.signal(sig, lambda *_: stop.set())
 
     log.info("review worker started")
+    _announce(settings)
     while not stop.is_set():
         try:
             with factory() as session:

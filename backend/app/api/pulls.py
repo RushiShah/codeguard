@@ -1,10 +1,11 @@
 import hashlib
+import hmac
 import uuid
 from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -15,6 +16,8 @@ from app.config import Settings, get_settings
 from app.db import get_session
 from app.models import (
     Finding,
+    Job,
+    PostedComment,
     Project,
     PullRequest,
     PullRequestFile,
@@ -26,6 +29,7 @@ from app.models import (
 )
 from app.org import get_or_create_default_org
 from app.review.jobs import enqueue
+from app.review.post.poster import dedupe_key
 from app.review.post.render import build_preview, default_draft_text
 from app.review.tools.normalize import SEVERITIES
 from app.review.tools.runner import BUILTIN_ADAPTERS
@@ -580,4 +584,142 @@ def get_review_preview(
         write_enabled=settings.github_write_enabled,
         head_sha=rev.head_sha,
         warnings=preview.warnings,
+    )
+
+
+class ApproveIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preview_hash: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    inline_finding_ids: list[uuid.UUID] = Field(default_factory=list, max_length=MAX_INLINE_IDS)
+
+
+class ApproveOut(BaseModel):
+    queued: bool
+    job_id: uuid.UUID
+
+
+class PostedSummaryOut(BaseModel):
+    status: str
+    github_comment_id: int | None
+    posted_at: datetime | None
+    error: str | None
+
+
+class PostedInlineOut(BaseModel):
+    finding_id: uuid.UUID | None
+    path: str | None
+    line: int | None
+    status: str
+    error: str | None
+
+
+class PostJobOut(BaseModel):
+    status: str
+    last_error: str | None
+    updated_at: datetime
+
+
+class PostedOut(BaseModel):
+    summary: PostedSummaryOut | None
+    inline: list[PostedInlineOut]
+    last_job: PostJobOut | None
+
+
+def _post_dedupe_key(rev: PullRequestRevision) -> str:
+    # One active post job per pull request: two posts to the same PR never run at once.
+    return f"post:{rev.pull_request_id}"
+
+
+@router.post("/revisions/{revision_id}/review/post", status_code=202,
+             response_model=ApproveOut)
+def approve_review_post(
+    revision_id: uuid.UUID,
+    body: ApproveIn,
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> ApproveOut:
+    """Approve the preview the owner saw and queue the post_review job. Never calls GitHub.
+
+    The preview is rebuilt with the same inline ids and must hash to ``preview_hash``.
+    404 "revision not found" / "no review yet"; 409, checked in this order: "write disabled"
+    (GITHUB_WRITE_ENABLED off), "not a github project", "preview changed", then
+    "post in progress" (a post job for this pull request is queued or running)."""
+    rev = _org_revision(session, revision_id)
+    _review_for(session, rev)
+    if not settings.github_write_enabled:
+        raise HTTPException(status_code=409, detail="write disabled")
+    repo = session.scalar(
+        select(Project.github_repo)
+        .join(PullRequest, PullRequest.project_id == Project.id)
+        .where(PullRequest.id == rev.pull_request_id,
+               PullRequest.organization_id == rev.organization_id,
+               Project.organization_id == rev.organization_id)
+    )
+    if not repo:
+        raise HTTPException(status_code=409, detail="not a github project")
+    ids = list(dict.fromkeys(body.inline_finding_ids))
+    preview = build_preview(session, rev, settings, inline_ids=set(ids))
+    if not hmac.compare_digest(preview.hash.encode("ascii"),
+                               body.preview_hash.encode("ascii")):
+        raise HTTPException(status_code=409, detail="preview changed")
+    try:
+        job = enqueue(session, "post_review", _post_dedupe_key(rev), {
+            "revision_id": str(rev.id),
+            "preview_hash": body.preview_hash,
+            "inline_ids": [str(i) for i in ids],
+        })
+        if job is None:
+            raise HTTPException(status_code=409, detail="post in progress")
+        session.commit()
+    except BaseException:
+        session.rollback()
+        raise
+    return ApproveOut(queued=True, job_id=job.id)
+
+
+@router.get("/revisions/{revision_id}/review/posted", response_model=PostedOut)
+def get_review_posted(
+    revision_id: uuid.UUID, session: Session = Depends(get_session)
+) -> PostedOut:
+    """What was posted to the revision's pull request (all its revisions) and the newest
+    post job. Inline rows map back to this revision's finding ids (else null).
+    ``last_job.updated_at`` is the job's ``run_after``: when its latest attempt was (or is)
+    due. 404 "revision not found" / "no review yet"."""
+    rev = _org_revision(session, revision_id)
+    _review_for(session, rev)
+    org = rev.organization_id
+    rows = list(session.scalars(
+        select(PostedComment)
+        .where(PostedComment.pull_request_id == rev.pull_request_id,
+               PostedComment.organization_id == org)
+        .order_by(PostedComment.path, PostedComment.line, PostedComment.created_at,
+                  PostedComment.id)
+    ))
+    by_key = {
+        dedupe_key(fp): fid for fid, fp in session.execute(
+            select(Finding.id, Finding.fingerprint)
+            .where(Finding.revision_id == rev.id, Finding.organization_id == org)
+        )
+    }
+    summary = next((r for r in rows if r.kind == "summary"), None)
+    job = session.scalars(
+        select(Job)
+        .where(Job.kind == "post_review", Job.dedupe_key == _post_dedupe_key(rev),
+               Job.organization_id == org)
+        .order_by(Job.created_at.desc(), Job.id.desc())
+        .limit(1)
+    ).first()
+    return PostedOut(
+        summary=None if summary is None else PostedSummaryOut(
+            status=summary.status, github_comment_id=summary.github_comment_id,
+            posted_at=summary.posted_at, error=summary.error,
+        ),
+        inline=[PostedInlineOut(
+            finding_id=by_key.get(r.dedupe_key), path=r.path, line=r.line,
+            status=r.status, error=r.error,
+        ) for r in rows if r.kind == "inline"],
+        last_job=None if job is None else PostJobOut(
+            status=job.status, last_error=job.last_error, updated_at=job.run_after,
+        ),
     )

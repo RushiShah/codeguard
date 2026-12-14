@@ -144,8 +144,9 @@ gives no patch); and a head-commit snapshot per revision.
   at the head SHA, which assumes GitHub serves fork commits that way. This is unverified until
   tried with a real token; the fallback `refs/pull/<n>/head` is not implemented.
 - Regression-risk analysis arrives in Plan 2B (see
-  [Regression risk (Plan 2B)](#regression-risk-plan-2b)); AI review and comment posting are
-  not done yet (Plans 2C-2D and 3).
+  [Regression risk (Plan 2B)](#regression-risk-plan-2b)); AI review arrives in Plans 2C-2D and
+  comment posting in Plan 3A (see
+  [Posting reviews to GitHub (Plan 3A)](#posting-reviews-to-github-plan-3a)).
 - On Windows the worker only shuts down gracefully on Ctrl+C. `start.ps1` stops it with
   `taskkill /PID <id> /T /F` (the whole process tree), which kills it; that is acceptable
   because interrupted jobs are recovered through the stale-lock path. Closing the console
@@ -626,7 +627,8 @@ without `ANTHROPIC_API_KEY`.
   (`stats.input_truncated`), and dropped files are not reviewed by the AI.
 - The AI sees patches only, not whole files, so it can miss issues that need more context.
 - No coding standards or project rules are applied yet (Plan 3).
-- The drafted change request is not posted to GitHub.
+- The drafted change request is posted only after the owner edits and approves it (see
+  [Posting reviews to GitHub (Plan 3A)](#posting-reviews-to-github-plan-3a)).
 - Prompt injection in the code under review can still skew the AI's prose (summary, triage,
   suggested findings). It can never lower the recommendation or cause `request_changes`; at
   most an injected `high` AI finding that passes the diff validation raises it to
@@ -642,6 +644,119 @@ without `ANTHROPIC_API_KEY`.
   database error or a lost lease) is not recorded, so it does not count toward the cap.
 - Only built-in tools (`semgrep`, `gitleaks`, `ruff`) are waited for. An unknown name in
   `TOOLS_ENABLED` is ignored by the tools job (a warning is logged) and by the review.
+
+## Posting reviews to GitHub (Plan 3A)
+
+Plan 3A lets you post a stored review to the pull request on GitHub, **only after you read
+and approve the exact text**. Posting is a separate job (`post_review`) run by the worker,
+under the identity of the `GITHUB_TOKEN` owner. Nothing is ever posted automatically.
+
+**Switch it on.** GitHub posting stays OFF until `GITHUB_WRITE_ENABLED=true` is set in
+`backend/.env` (git-ignored). The API and the worker both read it; the worker logs
+`GitHub posting is ENABLED` once at start when it is on. The token then also needs the
+fine-grained repository permission **`Pull requests: Read and write`** (in addition to
+`contents: read`). Without it the job fails with `github: write permission missing`.
+
+**Double lock.** A post needs both the setting and your approval of a preview hash. The hash
+covers the summary text and the selected inline comments. Approve the preview you saw:
+editing the draft or changing the selection requires a new preview and a new approval (the
+approve call answers 409 `preview changed`, and the job checks the hash again before
+writing anything).
+
+**The flow** (`$RID` is a revision id from `GET /pulls/{id}`):
+
+```bash
+H="Authorization: Bearer $TOKEN"
+# 1. The draft change request: your saved text, else the default built from the review.
+curl -s -H "$H" http://127.0.0.1:8000/revisions/$RID/review/draft
+# 2. Save your edited draft (plain text, at most 20000 characters).
+curl -s -X PUT -H "$H" -H 'Content-Type: application/json' \
+  -d '{"body":"Please guard the division in total()."}' \
+  http://127.0.0.1:8000/revisions/$RID/review/draft
+# 3. Preview exactly what would be posted, choosing inline findings by id (repeat inline=).
+curl -s -H "$H" "http://127.0.0.1:8000/revisions/$RID/review/preview?inline=$F1&inline=$F2"
+# 4. Approve that preview: same ids, the preview_hash it returned.
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
+  -d "{\"preview_hash\":\"$HASH\",\"inline_finding_ids\":[\"$F1\",\"$F2\"]}" \
+  http://127.0.0.1:8000/revisions/$RID/review/post
+# 5. What was posted, and the last post job's outcome.
+curl -s -H "$H" http://127.0.0.1:8000/revisions/$RID/review/posted
+```
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/revisions/{id}/review/draft` | `{body, is_default, updated_at}` |
+| PUT | `/revisions/{id}/review/draft` | `{"body": "..."}` |
+| GET | `/revisions/{id}/review/preview` | `?inline=<finding id>` (up to 100); `{summary_body, inline, preview_hash, write_enabled, head_sha, warnings}` |
+| POST | `/revisions/{id}/review/post` | `{"preview_hash", "inline_finding_ids"}` (up to 100); 202 `{"queued": true, "job_id"}` |
+| GET | `/revisions/{id}/review/posted` | `{summary, inline, last_job}` for the revision's pull request |
+
+The approve call never calls GitHub. It answers 404 `revision not found` / `no review yet`,
+422 for a bad body (the hash must be 64 hex characters), and 409, checked in this order:
+`write disabled`, `not a github project`, `preview changed`, `post in progress`. Only **one
+post job per pull request** can be queued or running at a time; while one is (including a
+job waiting to retry), another approval for that pull request answers 409
+`post in progress`, even an identical double-click. Once it has finished, approving the
+same preview again queues a new job.
+
+**What is posted.** One summary comment per pull request, updated in place on later posts
+(found again through a hidden `<!-- codeguard:summary pr=N -->` marker in a comment written
+by the token's user), plus the inline comments you selected: tool findings (critical, high,
+medium) and AI-suspected findings, only on changed lines (at most `POST_MAX_INLINE`, default
+20), posted as `COMMENT` reviews. Nothing else:
+no approve or request-changes review event, no labels, no status checks.
+
+**Neutralisation.** `@mentions`, team mentions, issue and commit cross-references, HTML and
+images are neutralised in everything we post, your own draft included, and text cannot
+contain our `codeguard:` marker text. Your draft is posted as a blockquote. AI-written text
+(summary and drafted change request) is a draft: read it before approving. The preview warns
+when AI text contains approval wording such as "LGTM".
+
+**Idempotency.** Re-running the same approval is safe: the summary is skipped when its text
+is unchanged and updated otherwise; an inline comment already posted for the same finding
+(by fingerprint, for any revision of the pull request) is never posted twice. Inline
+comments that failed are retried by the next approval.
+
+**Failures.** Shown in `last_job` of `GET .../posted` (and `error` per inline row). A failed
+job never changes the revision or the review. Job `last_error` values:
+
+| `last_error` | Meaning | Retried |
+| --- | --- | --- |
+| `write disabled` | `GITHUB_WRITE_ENABLED` is off in the worker | no |
+| `preview changed` | the text to post or the inline selection changed since approval | no |
+| `superseded: head moved` | the pull request has a newer head commit than the revision | no |
+| `no review` | the revision has no stored review | no |
+| `not a github project` | the project has no GitHub repository | no |
+| `github: write permission missing` | the token lacks `Pull requests: Read and write` | no |
+| `github: authentication failed` | the token is invalid or expired (401) | no |
+| `github: rejected` | GitHub refused the summary (422) or it failed local checks | no |
+| `github: not found` | the pull request or repository is gone | no |
+| `not found` | the revision, pull request or project row is missing | no |
+| `bad payload` | the job's payload is malformed | no |
+| `github token not configured` | `GITHUB_TOKEN` is empty in the worker | no |
+| `github: rate limited` / `github: unavailable` | try again later | yes, with backoff (3 attempts) |
+| an exception class name | unexpected error | yes, with backoff |
+
+An inline comment error does not fail the job: the row is stored `failed` with
+`github: rejected`, `github: rate limited`, `github: unavailable`,
+`github: write permission missing` or `github: not found`, and the summary stays posted.
+
+**Known risk.** The job commits its rows once, after the GitHub writes. A crash between a
+GitHub write and that commit, or an ambiguous timeout (the request reached GitHub but no
+answer came back), can leave comments on GitHub that we did not record: re-approving can then
+post those inline comments a second time. The summary comment self-heals through its marker.
+
+**Known limits**
+
+- No editing or deleting of inline comments after posting, and no threaded replies.
+- Comments appear under the token owner's account (no GitHub App identity).
+- The summary comment shows only the newest posted revision.
+- No posting for ZIP projects.
+- The live path is UNVERIFIED: GitHub's write endpoints have only been exercised against
+  fakes. It stays unverified until the owner runs the opt-in live test (Task 7 will add
+  `tests/review/post/test_live_post.py`, run with `CG_LIVE_GITHUB_WRITE=1`).
+- `last_job.updated_at` is the job's `run_after` (when its latest attempt was or is due):
+  jobs have no separate update timestamp.
 
 ## Known limits
 

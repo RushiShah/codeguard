@@ -86,6 +86,21 @@ def _no_review_in_worker(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_post_in_worker(monkeypatch):
+    """The worker's post_review job posts nothing and makes no GitHub call: it is a
+    deterministic stub that reports an unchanged summary (queue-draining tests then see the
+    job finish). Tests that need the real posting monkeypatch ``app.worker.post_review``
+    themselves, with the real function and a fake API."""
+    from app import worker
+    from app.review.post.poster import PostResult
+
+    def stub(session, revision, api, settings, *, approved_hash, inline_ids):
+        return PostResult("unchanged", 0, 0, 0)
+
+    monkeypatch.setattr(worker, "post_review", stub)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_llm_provider(monkeypatch):
     """No test reaches a real LLM: the provider factory raises unless a test overrides it
     (``monkeypatch.setattr(app.review.ai.provider, "get_provider", ...)``). Production code

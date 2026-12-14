@@ -239,3 +239,251 @@ def test_put_and_preview_do_not_touch_github(api, session):
     rev = setup(session)
     assert api.put(url(rev, "draft"), json={"body": "x"}).status_code == 200
     assert api.get(url(rev, "preview")).status_code == 200
+
+
+# ---- approve (POST /review/post) and posted status ----
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+from app.models import Job, PostedComment, Project, PullRequest  # noqa: E402
+from app.review.jobs import enqueue  # noqa: E402
+
+POSTED_FIELDS = {"summary", "inline", "last_job"}
+SUMMARY_FIELDS = {"status", "github_comment_id", "posted_at", "error"}
+POSTED_INLINE_FIELDS = {"finding_id", "path", "line", "status", "error"}
+JOB_FIELDS = {"status", "last_error", "updated_at"}
+
+
+@pytest.fixture
+def write_on():
+    app.dependency_overrides[get_settings] = lambda: get_settings().model_copy(
+        update={"github_write_enabled": True})
+    yield
+    app.dependency_overrides.pop(get_settings, None)
+
+
+def preview_hash(api, rev, ids=()):
+    r = api.get(url(rev, "preview"), params=[("inline", str(i)) for i in ids])
+    assert r.status_code == 200
+    return r.json()["preview_hash"]
+
+
+def approve(api, rev, h, ids=()):
+    return api.post(url(rev, "post"),
+                    json={"preview_hash": h, "inline_finding_ids": [str(i) for i in ids]})
+
+
+def post_jobs(session):
+    session.expire_all()
+    return list(session.scalars(select(Job).where(Job.kind == "post_review")))
+
+
+def test_approve_queues_one_job_per_pull_request(api, session, write_on):
+    rev = setup(session)
+    a = mk_finding(session, rev, severity="high", line=5)
+    b = mk_finding(session, rev, severity="medium", line=6)
+    mk_files(session, rev)
+    h = preview_hash(api, rev, [a.id, b.id])
+    r = approve(api, rev, h, [b.id, a.id, a.id])
+    assert r.status_code == 202
+    assert set(r.json()) == {"queued", "job_id"}
+    assert r.json()["queued"] is True
+    [job] = post_jobs(session)
+    assert str(job.id) == r.json()["job_id"]
+    assert job.status == "queued"
+    assert job.dedupe_key == f"post:{rev.pull_request_id}"
+    assert job.payload == {"revision_id": str(rev.id), "preview_hash": h,
+                           "inline_ids": [str(b.id), str(a.id)]}
+
+    again = approve(api, rev, h, [a.id, b.id])
+    assert (again.status_code, again.json()) == (409, {"detail": "post in progress"})
+    assert len(post_jobs(session)) == 1
+
+    job.status = "running"
+    session.flush()
+    again = approve(api, rev, h, [a.id, b.id])
+    assert (again.status_code, again.json()) == (409, {"detail": "post in progress"})
+
+    for finished in ("done", "failed"):
+        post_jobs(session)[-1].status = finished
+        session.flush()
+        r = approve(api, rev, h, [a.id, b.id])
+        assert r.status_code == 202 and r.json()["queued"] is True
+    assert sorted(j.status for j in post_jobs(session)) == ["done", "failed", "queued"]
+
+
+def test_approve_without_inline_ids(api, session, write_on):
+    rev = setup(session)
+    h = preview_hash(api, rev)
+    r = api.post(url(rev, "post"), json={"preview_hash": h})
+    assert r.status_code == 202
+    assert post_jobs(session)[0].payload["inline_ids"] == []
+
+
+def test_approve_100_ids_accepted(api, session, write_on):
+    rev = setup(session)
+    ids = [uuid.uuid4() for _ in range(100)]
+    h = preview_hash(api, rev, ids)
+    assert approve(api, rev, h, ids).status_code == 202
+
+
+def test_approve_write_disabled_is_checked_first(api, session):
+    rev = setup(session)
+    h = preview_hash(api, rev)
+    project = session.get(Project, session.get(PullRequest, rev.pull_request_id).project_id)
+    for bad_hash in (h, "0" * 64):
+        r = approve(api, rev, bad_hash)
+        assert (r.status_code, r.json()) == (409, {"detail": "write disabled"})
+    project.github_repo = None
+    session.flush()
+    r = approve(api, rev, "0" * 64)
+    assert (r.status_code, r.json()) == (409, {"detail": "write disabled"})
+    assert post_jobs(session) == []
+
+
+def test_approve_not_github_before_preview_changed(api, session, write_on):
+    rev = setup(session)
+    h = preview_hash(api, rev)
+    project = session.get(Project, session.get(PullRequest, rev.pull_request_id).project_id)
+    project.github_repo = None
+    session.flush()
+    for any_hash in (h, "0" * 64):
+        r = approve(api, rev, any_hash)
+        assert (r.status_code, r.json()) == (409, {"detail": "not a github project"})
+    assert post_jobs(session) == []
+
+
+def test_approve_preview_changed(api, session, write_on):
+    rev = setup(session)
+    a = mk_finding(session, rev, severity="high", line=5)
+    mk_files(session, rev)
+    h = preview_hash(api, rev, [a.id])
+    for args in (("0" * 64, [a.id]), (h, []), (h.upper(), [a.id])):
+        r = approve(api, rev, *args)
+        assert (r.status_code, r.json()) == (409, {"detail": "preview changed"})
+    api.put(url(rev, "draft"), json={"body": "edited"})
+    r = approve(api, rev, h, [a.id])
+    assert (r.status_code, r.json()) == (409, {"detail": "preview changed"})
+    assert post_jobs(session) == []
+    assert approve(api, rev, preview_hash(api, rev, [a.id]), [a.id]).status_code == 202
+
+
+@pytest.mark.parametrize("payload", [
+    {},
+    {"inline_finding_ids": []},
+    {"preview_hash": "a" * 63},
+    {"preview_hash": "a" * 65},
+    {"preview_hash": "g" * 64},
+    {"preview_hash": " " + "a" * 63},
+    {"preview_hash": "a" * 64 + "\n"},
+    {"preview_hash": 5},
+    {"preview_hash": None},
+    {"preview_hash": "a" * 64, "extra": 1},
+    {"preview_hash": "a" * 64, "inline_finding_ids": ["nope"]},
+    {"preview_hash": "a" * 64, "inline_finding_ids": "x"},
+    {"preview_hash": "a" * 64, "inline_finding_ids": [str(uuid.uuid4()) for _ in range(101)]},
+])
+def test_approve_validation(api, session, write_on, payload):
+    rev = setup(session)
+    assert api.post(url(rev, "post"), json=payload).status_code == 422
+    assert post_jobs(session) == []
+
+
+def test_approve_and_posted_require_login(client, session):
+    rev = setup(session)
+    assert client.post(url(rev, "post"), json={"preview_hash": "a" * 64}).status_code == 401
+    assert client.get(url(rev, "posted")).status_code == 401
+
+
+def test_approve_and_posted_404s(api, session, write_on):
+    no_review = mk_rev(session)
+    org = Organization(name="other")
+    session.add(org)
+    session.flush()
+    foreign = mk_rev(session, org)
+    mk_review(session, foreign)
+    body = {"preview_hash": "a" * 64}
+    for tail, call in (("post", lambda u: api.post(u, json=body)), ("posted", api.get)):
+        r = call(f"/revisions/{uuid.uuid4()}/review/{tail}")
+        assert (r.status_code, r.json()) == (404, {"detail": "revision not found"})
+        r = call(url(foreign, tail))
+        assert (r.status_code, r.json()) == (404, {"detail": "revision not found"})
+        r = call(url(no_review, tail))
+        assert (r.status_code, r.json()) == (404, {"detail": "no review yet"})
+    assert post_jobs(session) == []
+
+
+def test_approve_and_posted_do_not_touch_github(api, session, write_on):
+    # conftest's write guard fails any GitHub write or request; none may be attempted.
+    rev = setup(session)
+    assert approve(api, rev, preview_hash(api, rev)).status_code == 202
+    assert api.get(url(rev, "posted")).status_code == 200
+
+
+def test_posted_empty(api, session):
+    rev = setup(session)
+    r = api.get(url(rev, "posted"))
+    assert r.status_code == 200
+    assert r.json() == {"summary": None, "inline": [], "last_job": None}
+
+
+def mk_posted(session, rev, kind, key, **kw):
+    row = PostedComment(
+        organization_id=rev.organization_id, pull_request_id=rev.pull_request_id,
+        revision_id=rev.id, kind=kind, dedupe_key=key, body_hash="h" * 64,
+        status=kw.pop("status", "posted"), **kw,
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def test_posted_shapes_and_mapping(api, session):
+    rev = setup(session)
+    f = mk_finding(session, rev, severity="high", line=5)
+    older = setup(session)  # another pull request: its rows and jobs are not shown
+    at = datetime(2030, 1, 2, tzinfo=timezone.utc)
+    mk_posted(session, rev, "summary", "summary", github_comment_id=77, posted_at=at)
+    mk_posted(session, rev, "inline", f.fingerprint, path="a.py", line=5, posted_at=at)
+    mk_posted(session, rev, "inline", "9" * 64, path="b.py", line=2, status="failed",
+              error="github: rejected")
+    mk_posted(session, older, "inline", f.fingerprint, path="x.py", line=1)
+    first = enqueue(session, "post_review", f"post:{rev.pull_request_id}", {})
+    first.status, first.last_error = "failed", "github: rate limited"
+    first.created_at = at
+    session.flush()
+    newest = enqueue(session, "post_review", f"post:{rev.pull_request_id}", {})
+    newest.status, newest.last_error = "failed", "superseded: head moved"
+    newest.created_at = at + timedelta(minutes=1)
+    newest.run_after = at + timedelta(minutes=2)
+    session.flush()
+    enqueue(session, "post_review", f"post:{older.pull_request_id}", {})
+
+    r = api.get(url(rev, "posted"))
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) == POSTED_FIELDS
+    assert set(body["summary"]) == SUMMARY_FIELDS
+    assert body["summary"]["status"] == "posted"
+    assert body["summary"]["github_comment_id"] == 77
+    assert body["summary"]["error"] is None
+    assert datetime.fromisoformat(body["summary"]["posted_at"]) == at
+    assert [set(i) for i in body["inline"]] == [POSTED_INLINE_FIELDS] * 2
+    assert body["inline"] == [
+        {"finding_id": str(f.id), "path": "a.py", "line": 5, "status": "posted",
+         "error": None},
+        {"finding_id": None, "path": "b.py", "line": 2, "status": "failed",
+         "error": "github: rejected"},
+    ]
+    assert set(body["last_job"]) == JOB_FIELDS
+    assert body["last_job"]["status"] == "failed"
+    assert body["last_job"]["last_error"] == "superseded: head moved"
+    assert datetime.fromisoformat(body["last_job"]["updated_at"]) == at + timedelta(minutes=2)
+    for word in ("fingerprint", "organization_id", "dedupe_key", f.fingerprint, "h" * 64):
+        assert word not in r.text
+
+    other = api.get(url(older, "posted")).json()
+    assert other["summary"] is None
+    assert other["inline"] == [{"finding_id": None, "path": "x.py", "line": 1,
+                                "status": "posted", "error": None}]
+    assert other["last_job"]["status"] == "queued"
