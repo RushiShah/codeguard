@@ -98,6 +98,56 @@ def _no_real_llm_provider(monkeypatch):
     monkeypatch.setattr(provider, "get_provider", refuse)
 
 
+# Every GitHubApi method that can change something on GitHub. ``_send`` is the one helper
+# all writes go through, so guarding it too also covers any write added later.
+GITHUB_WRITE_METHODS = (
+    "create_issue_comment",
+    "update_issue_comment",
+    "create_pull_review",
+    "create_pull_comment",
+    "_send",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_github_writes(monkeypatch):
+    """No test writes to GitHub by accident: every write method of ``GitHubApi`` (listed in
+    ``GITHUB_WRITE_METHODS``) raises ``AssertionError`` on the class itself, whatever
+    transport or token the instance has. Reads are not guarded (their tests use fake
+    transports).
+
+    To test the real write methods against a fake transport, a test opts out explicitly by
+    requesting the ``real_github_writes`` fixture (or ``pytest.mark.usefixtures`` on a
+    module). The opt-out lasts for that one test only: monkeypatch undoes it afterwards."""
+    from app.review.github_api import GitHubApi
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("real GitHub write attempted in a test")
+
+    for name in GITHUB_WRITE_METHODS:
+        monkeypatch.setattr(GitHubApi, name, refuse)
+
+
+@pytest.fixture
+def real_github_writes(_no_real_github_writes, monkeypatch):
+    """Lift the write guard for one test: put back the original methods (as they were
+    defined on the class at import time). Use only with a fake transport."""
+    from app.review.github_api import GitHubApi
+
+    for name in GITHUB_WRITE_METHODS:
+        monkeypatch.setattr(GitHubApi, name, _ORIGINAL_GITHUB_WRITES[name])
+
+
+def _capture_github_writes() -> dict:
+    from app.review.github_api import GitHubApi
+
+    return {name: vars(GitHubApi)[name] for name in GITHUB_WRITE_METHODS}
+
+
+# Captured at conftest import, before any fixture patches the class.
+_ORIGINAL_GITHUB_WRITES = _capture_github_writes()
+
+
 @pytest.fixture
 def session(engine):
     conn = engine.connect()

@@ -55,6 +55,10 @@ class Settings(BaseSettings):
     ai_max_ai_findings: int = 15
     ai_monthly_token_cap: int = 5_000_000
     review_wait_seconds: int = 900
+    # Posting approved reviews to GitHub (Plan 3A). Off until the owner turns it on.
+    github_write_enabled: bool = False
+    post_max_inline: int = 20
+    summary_max_chars: int = 60000
     # Accepted Host header values (DNS-rebinding defense). Env ALLOWED_HOSTS is a JSON list.
     allowed_hosts: list[str] = ["127.0.0.1", "localhost"]
     # Serve /docs, /redoc and /openapi.json only when true.
