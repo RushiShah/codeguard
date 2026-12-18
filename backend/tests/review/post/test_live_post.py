@@ -22,12 +22,13 @@ What each test writes:
 3. ``test_inline_outside_diff_is_rejected``: expected to write NOTHING: it tries one inline
    comment on a path that is not in the PR and expects GitHub to refuse it. If GitHub
    unexpectedly accepts it, the test fails loudly and names the comment id to delete.
-4. ``test_empty_body_review_with_inline_comment``: only when ``CG_LIVE_GITHUB_PATH`` and
+4. ``test_comment_review_with_inline_comment``: only when ``CG_LIVE_GITHUB_PATH`` and
    ``CG_LIVE_GITHUB_LINE`` name a line that IS changed in the PR. It posts ONE ``COMMENT``
-   review with an empty review body holding one inline comment that contains the marker
-   ``<!-- codeguard:finding fp=livecheck -->``. Purpose: the open question whether GitHub
-   accepts a review with an empty body (that is how ``create_pull_review`` sends it). The
-   inline comment is left behind; find it by the marker text and delete it by hand.
+   review exactly as ``create_pull_review`` sends it: the fixed one-line review body
+   ``REVIEW_BODY`` and one inline comment that contains the marker
+   ``<!-- codeguard:finding fp=livecheck -->``. Purpose: verify GitHub accepts that review
+   shape. The review and its inline comment are left behind; find them by the marker or
+   the review text and delete the comment by hand.
 5. ``test_invalid_token_maps_to_auth_error``: nothing written (``GET /user`` with a
    deliberately invalid token); needs network but no valid token, repository or PR.
 
@@ -144,7 +145,6 @@ def test_inline_outside_diff_is_rejected(api, live_env, record_property):
     except (GitHubRejected, GitHubNotFound) as exc:
         # Records which one GitHub really answers (422 rejected or 404 not found); see the
         # module docstring for how to read it.
-        assert isinstance(exc, (GitHubRejected, GitHubNotFound)), type(exc).__name__
         record_property("outside_diff_exception", type(exc).__name__)
         return
     pytest.fail(
@@ -157,10 +157,10 @@ def test_inline_outside_diff_is_rejected(api, live_env, record_property):
     not (os.environ.get("CG_LIVE_GITHUB_PATH") and os.environ.get("CG_LIVE_GITHUB_LINE")),
     reason="needs a PR with a known changed line: set CG_LIVE_GITHUB_PATH and CG_LIVE_GITHUB_LINE",
 )
-def test_empty_body_review_with_inline_comment(api, live_env):
-    """The open question: does GitHub accept a COMMENT review with an empty review body
-    and one inline comment? Leaves ONE inline comment behind (marker
-    ``<!-- codeguard:finding fp=livecheck -->``): delete it by hand."""
+def test_comment_review_with_inline_comment(api, live_env):
+    """GitHub accepts a COMMENT review with the fixed review body ``REVIEW_BODY`` and one
+    inline comment, as ``create_pull_review`` sends it. Leaves ONE review with ONE inline
+    comment behind (marker ``<!-- codeguard:finding fp=livecheck -->``): delete it by hand."""
     repo, number = live_env["repo"], live_env["number"]
     path = os.environ["CG_LIVE_GITHUB_PATH"].strip()
     line_text = os.environ["CG_LIVE_GITHUB_LINE"].strip()
@@ -175,12 +175,15 @@ def test_empty_body_review_with_inline_comment(api, live_env):
     )
     try:
         ids = api.create_pull_review(repo, number, head_sha, [comment])
-    except GitHubRejected:
+    except GitHubRejected as exc:
         pytest.fail(
-            "GitHub rejected the review with an EMPTY body (422): the empty-body question is "
-            "answered NO - create_pull_review must send a non-empty review body"
+            f"GitHub answered {type(exc).__name__} (422) to the COMMENT review. Either "
+            f"{path}:{line} is not a changed line of PR #{number} (check "
+            "CG_LIVE_GITHUB_PATH / CG_LIVE_GITHUB_LINE against the PR diff), or GitHub "
+            "rejected the review shape (fixed body, event COMMENT, line/side RIGHT)"
         )
-    assert isinstance(ids, list)  # [] means "created, ids unknown"; both are fine
+    # [] means "created, ids unknown"; otherwise exactly the one comment we sent.
+    assert ids == [] or (len(ids) == 1 and isinstance(ids[0], int) and ids[0] > 0), ids
 
 
 def test_invalid_token_maps_to_auth_error(real_github_writes):

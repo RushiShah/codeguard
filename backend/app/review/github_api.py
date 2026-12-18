@@ -73,6 +73,9 @@ _MAX_REVIEW_COMMENTS = 50
 # A review holds at most 50 comments, so one page of 100 is enough; one more is slack.
 _MAX_REVIEW_COMMENT_PAGES = 2
 _MAX_LOGIN = 100
+# The fixed body of every inline review: GitHub requires a body for a COMMENT review.
+# No untrusted text ever goes into it.
+REVIEW_BODY = "CodeGuard inline findings (automated evidence, not an approval)."
 # How much of a write 403's body is read to tell a secondary rate limit from a denial.
 _SNIFF_BYTES = 4096
 
@@ -563,7 +566,7 @@ class GitHubApi:
         payload = {
             "commit_id": commit_id,
             "event": "COMMENT",
-            "body": "",
+            "body": REVIEW_BODY,
             "comments": [{"path": c.path, "line": c.line, "side": "RIGHT", "body": c.body} for c in comments],
         }
         data = self._send("POST", f"/repos/{repo}/pulls/{number}/reviews", payload)

@@ -129,8 +129,10 @@ def dedupe_key(fingerprint: str) -> str:
     return fingerprint if len(fingerprint) <= DEDUPE_KEY_MAX else _sha256(fingerprint)
 
 
-def _stop_error(exc: Exception) -> str | None:
-    """The fixed error for an inline failure that stops posting, else None."""
+def _stop_error(exc: Exception) -> str:
+    """The fixed error for an inline failure that stops posting (callers pass only rate
+    limit, outage, auth/permission and not-found errors; anything else reads as an
+    outage)."""
     if isinstance(exc, GitHubRateLimited):
         return ERR_RATE_LIMITED
     if isinstance(exc, GitHubUnavailable):
@@ -139,7 +141,7 @@ def _stop_error(exc: Exception) -> str | None:
         return ERR_PERMISSION
     if isinstance(exc, GitHubNotFound):
         return ERR_NOT_FOUND
-    return None
+    return ERR_UNAVAILABLE
 
 
 def _same_hash(actual: str, approved: object) -> bool:
@@ -291,7 +293,6 @@ def _post_one_by_one(api: GitHubApi, repo: str, number: int, head_sha: str,
             continue
         except (GitHubRateLimited, GitHubUnavailable, GitHubAuthError, GitHubNotFound) as exc:
             error = _stop_error(exc)
-            assert error is not None
             for q in chunk[i:]:
                 rows.failed_with(q, error)
             return error

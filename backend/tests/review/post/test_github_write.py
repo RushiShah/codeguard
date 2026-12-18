@@ -230,7 +230,7 @@ def test_create_pull_review_request_and_ids():
     assert rec.body(0) == {
         "commit_id": SHA,
         "event": "COMMENT",
-        "body": "",
+        "body": "CodeGuard inline findings (automated evidence, not an approval).",
         "comments": [
             {"path": "a.py", "line": 3, "side": "RIGHT", "body": "first"},
             {"path": "b/c.py", "line": 40, "side": "RIGHT", "body": "second"},
@@ -663,3 +663,13 @@ def test_invalid_write_inputs_make_no_request():
             call()
         assert TOKEN not in str(ei.value)
     assert rec.requests == []
+
+
+def test_review_body_is_a_fixed_short_non_empty_constant():
+    from app.review import github_api
+
+    assert github_api.REVIEW_BODY == (
+        "CodeGuard inline findings (automated evidence, not an approval).")
+    assert 0 < len(github_api.REVIEW_BODY) <= 100
+    for word in ("@", "<", "codeguard:", "LGTM", "approved"):
+        assert word not in github_api.REVIEW_BODY

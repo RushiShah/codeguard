@@ -15,6 +15,10 @@ from app.org import get_or_create_default_org
 MAX_PAYLOAD_BYTES = 64 * 1024
 MAX_ERROR_CHARS = 2000
 DEDUPE_INDEX = "uq_jobs_active_kind_dedupe_key"
+# Kinds whose stale running jobs are failed ("interrupted") instead of re-claimed: their
+# side effects outside the database cannot be rolled back, so they never run twice unasked.
+NO_RECLAIM_KINDS = frozenset({"post_review"})
+INTERRUPTED = "interrupted"
 
 
 def _utcnow() -> datetime:
@@ -80,6 +84,14 @@ def claim_next(
         if job.status == "running" and job.attempts >= job.max_attempts:
             job.status = "failed"
             job.last_error = "lock timeout, attempts exhausted"
+            job.locked_at = None
+            session.flush()
+            continue
+        if job.status == "running" and job.kind in NO_RECLAIM_KINDS:
+            # The worker died mid-job (killed, crashed, slept past the lease). It may have
+            # written to GitHub without recording it; a re-run would post again, unasked.
+            job.status = "failed"
+            job.last_error = INTERRUPTED
             job.locked_at = None
             session.flush()
             continue

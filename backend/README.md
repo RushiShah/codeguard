@@ -149,7 +149,9 @@ gives no patch); and a head-commit snapshot per revision.
   [Posting reviews to GitHub (Plan 3A)](#posting-reviews-to-github-plan-3a)).
 - On Windows the worker only shuts down gracefully on Ctrl+C. `start.ps1` stops it with
   `taskkill /PID <id> /T /F` (the whole process tree), which kills it; that is acceptable
-  because interrupted jobs are recovered through the stale-lock path. Closing the console
+  because interrupted jobs are recovered through the stale-lock path (except a post job,
+  which is marked `interrupted` instead of re-run; see
+  [Posting reviews to GitHub (Plan 3A)](#posting-reviews-to-github-plan-3a)). Closing the console
   window instead of pressing Ctrl+C leaves the hidden worker running: stop it manually. The
   next `start.ps1` would start a second worker, which is safe because of job dedupe, but both
   write to `worker.log`.
@@ -656,6 +658,11 @@ under the identity of the `GITHUB_TOKEN` owner. Nothing is ever posted automatic
 `GitHub posting is ENABLED` once at start when it is on. The token then also needs the
 fine-grained repository permission **`Pull requests: Read and write`** (in addition to
 `contents: read`). Without it the job fails with `github: write permission missing`.
+A fine-grained token cannot reach a repository owned by another *personal* account where
+you are only a collaborator, and an organisation can block fine-grained tokens. In those
+cases use a classic personal access token with the `repo` scope. Be aware that it reaches
+every repository you can access, with full write access, so keep it out of anything but
+`backend/.env`.
 
 **Double lock.** A post needs both the setting and your approval of a preview hash. The hash
 covers the summary text and the selected inline comments. Approve the preview you saw:
@@ -703,14 +710,19 @@ same preview again queues a new job.
 (found again through a hidden `<!-- codeguard:summary pr=N -->` marker in a comment written
 by the token's user), plus the inline comments you selected: tool findings (critical, high,
 medium) and AI-suspected findings, only on changed lines (at most `POST_MAX_INLINE`, default
-20), posted as `COMMENT` reviews. Nothing else:
+20). Each batch of up to 30 inline comments is one `COMMENT` review: a one-line header
+("CodeGuard inline findings (automated evidence, not an approval).") plus the inline
+comments. If GitHub refuses a review, its comments are posted one at a time. Nothing else:
 no approve or request-changes review event, no labels, no status checks.
 
 **Neutralisation.** `@mentions`, team mentions, issue and commit cross-references, HTML and
 images are neutralised in everything we post, your own draft included, and text cannot
 contain our `codeguard:` marker text. Your draft is posted as a blockquote. AI-written text
 (summary and drafted change request) is a draft: read it before approving. The preview warns
-when AI text contains approval wording such as "LGTM".
+(`draft text contains approval wording`) when the text to post as the requested changes,
+your own draft included, says something like "LGTM", "approved", "looks good to me",
+"ship it", "safe to merge" or "good to merge". An inline comment's title sits behind a
+`**Title:**` label, so it cannot open a code fence, heading or quote.
 
 **Idempotency.** Re-running the same approval is safe: the summary is skipped when its text
 is unchanged and updated otherwise; an inline comment already posted for the same finding
@@ -735,6 +747,7 @@ job never changes the revision or the review. Job `last_error` values:
 | `bad payload` | the job's payload is malformed | no |
 | `github token not configured` | `GITHUB_TOKEN` is empty in the worker | no |
 | `internal error` | any unexpected error, a database error included | no |
+| `interrupted` | the worker stopped mid-post (killed, crashed, laptop asleep past the 900 s lease) | no: never re-run |
 | `github: rate limited` / `github: unavailable` | GitHub asked us to wait, at the head check or the summary (before any inline write) | yes, with backoff (3 attempts) |
 
 An inline comment error does not fail the job: the row is stored `failed` with
@@ -752,18 +765,24 @@ tests/review/post/test_live_post.py`. It creates and then edits one issue commen
 `<!-- codeguard:summary pr=N -->` and "CodeGuard live check (safe to delete)") and tries one
 inline comment outside the diff, which GitHub must refuse. With `CG_LIVE_GITHUB_PATH` and
 `CG_LIVE_GITHUB_LINE` (a line changed in that PR) it also posts one inline review comment
-(marker `<!-- codeguard:finding fp=livecheck -->`) to learn whether GitHub accepts an empty
-review body. A fifth test sends a deliberately invalid token and needs network access but no
+(marker `<!-- codeguard:finding fp=livecheck -->`), sent exactly as the worker sends it, to
+check that GitHub accepts that review (fixed one-line body, event `COMMENT`). A fifth test sends a deliberately invalid token and needs network access but no
 repository. The token in `backend/.env` must be write-capable for the scratch repository. The
 comments are left behind: delete them by hand.
 
-**Known risk.** The job commits its rows once, after the GitHub writes. A crash between a
-GitHub write and that commit, a final failure after the writes (for example a database
-error at the commit, which ends the job as `internal error`), or an ambiguous timeout (the
-request reached GitHub but no answer came back) can leave GitHub ahead of our rows. Such a
-job is never retried automatically. Re-approving posts again only the inline comments that
-are recorded as failed or not recorded at all, so comments that reached GitHub without
-being recorded can appear twice. The summary comment self-heals through its marker.
+**Known risk.** The job commits its rows once, after the GitHub writes. Some events can
+leave GitHub ahead of our rows:
+
+- the worker is killed mid-post (`start.ps1` stops it with `taskkill /F`; a crash or laptop
+  sleep has the same effect). The job then shows `interrupted` once its lease runs out.
+- a final failure after the writes, for example a database error at the commit, which ends
+  the job as `internal error`.
+- an ambiguous timeout: the request reached GitHub but no answer came back.
+
+None of these jobs is ever re-run automatically. Re-approving posts again only the inline
+comments that are recorded as failed or not recorded at all, so comments that reached
+GitHub without being recorded can appear twice. The summary comment self-heals through its
+marker.
 
 **Known limits**
 

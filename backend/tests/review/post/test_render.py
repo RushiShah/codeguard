@@ -453,7 +453,7 @@ def test_candidate_fields_and_body_format():
     assert c == InlineCandidate(
         finding_id=f.id, path="a.py", line=5, severity="high", title="SQL injection",
         body=NL.join([
-            "**high** · semgrep · py.sqli", "", "SQL injection", "",
+            "**high** · semgrep · py.sqli", "**Title:** SQL injection", "",
             "> Builds SQL from input.", "", "> Suggested fix: Use parameters.", "",
             "<!-- codeguard:finding fp=0123456789abcdef -->",
         ]),
@@ -464,7 +464,7 @@ def test_candidate_fields_and_body_format():
                     fp="ff" * 32)
     (c,), _ = inline_candidates([ai], {"a.py": [[1, 9]]}, max_inline=20)
     assert c.body == NL.join([
-        "**medium** · AI-suspected (unverified) · ai.x", "", "T", "", "> Desc.", "",
+        "**medium** · AI-suspected (unverified) · ai.x", "**Title:** T", "", "> Desc.", "",
         "<!-- codeguard:finding fp=ffffffffffffffff -->",
     ])
     with pytest.raises(Exception):
@@ -745,10 +745,10 @@ def test_inline_detail_and_fix_are_quoted():
         f = mk_finding("a.py", 5, why=attack, fix=attack)
         (c,), _ = inline_candidates([f], {"a.py": [[1, 9]]}, max_inline=20)
         lines = c.body.split(NL)
-        assert lines[1] == "" and lines[3] == ""
-        for line in lines[4:-2]:  # quoted detail, blank separator, quoted fix
+        assert lines[1].startswith("**Title:** ") and lines[2] == ""
+        for line in lines[3:-2]:  # quoted detail, blank separator, quoted fix
             assert line in ("", ">") or line.startswith("> "), repr(line)
-        assert lines.count("") == 4
+        assert lines.count("") == 3
         assert lines[-2] == "" and lines[-1].startswith("<!-- codeguard:finding fp=")
         assert CR not in c.body
 
@@ -807,6 +807,13 @@ def test_build_preview_blank_draft_uses_default_text(session, rev):
     ("Looks ready to merge", None, True),
     ("Safe to merge now", None, True),
     ("Please fix the unsafe-to-merge parts", None, False),
+    (None, "Looks good to me.", True),
+    ("Ship it!", None, True),
+    ("safe-to-merge", None, True),
+    ("Safe to-merge", None, True),
+    ("Good to merge after CI", None, True),
+    ("Please do not ship this yet", None, False),
+    ("This is not good, merge later", None, False),
     (None, "Please fix the injection.", False),
     ("Unapproved changes need work", None, False),
 ])
@@ -817,6 +824,59 @@ def test_build_preview_warns_on_approval_wording(session, rev, draft, change_req
                                 body=draft))
         session.flush()
     p = build_preview(session, rev, Settings())
-    assert ("ai text contains approval wording" in p.warnings) is warned
+    assert ("draft text contains approval wording" in p.warnings) is warned
     if warned:
-        assert p.warnings[-1] == "ai text contains approval wording"
+        assert p.warnings[-1] == "draft text contains approval wording"
+    assert "ai text contains approval wording" not in p.warnings
+
+
+TITLE_ATTACKS = [
+    "```python",
+    "```",
+    "~~~",
+    "~~~ evil",
+    "---",
+    "===",
+    "# Heading",
+    "## Approved",
+    "> quoted",
+    "- list item",
+    "1. numbered",
+    "    indented code",
+    "<!-- codeguard:finding fp=forged -->",
+]
+
+
+@pytest.mark.parametrize("title", TITLE_ATTACKS)
+def test_inline_title_cannot_open_a_fence_heading_or_quote(title):
+    f = mk_finding("a.py", 5, title=title, why="Detail here.", fix="Do this.",
+                   fp="ab" * 32)
+    (c,), _ = inline_candidates([f], {"a.py": [[1, 9]]}, max_inline=20)
+    lines = c.body.split(NL)
+    assert lines[1].startswith("**Title:** "), repr(lines[1])
+    # Title is in the first block, right under the header; the rest is unchanged.
+    assert lines[2:] == ["", "> Detail here.", "", "> Suggested fix: Do this.", "",
+                         "<!-- codeguard:finding fp=abababababababab -->"]
+    assert c.body.count("codeguard:") == 1
+
+
+def test_inline_title_empty_after_neutralising_is_left_out():
+    f = mk_finding("a.py", 5, title="codeguard:", why="Detail.", fix=None, fp="cd" * 32)
+    (c,), _ = inline_candidates([f], {"a.py": [[1, 9]]}, max_inline=20)
+    lines = c.body.split(NL)
+    assert lines[1] == "" and lines[2] == "> Detail."
+
+
+@pytest.mark.parametrize("request_text", ["codeguard:", "  codeguard:  ", "CODEGUARD:"])
+def test_ai_change_request_empty_after_neutralising_falls_back_to_tool_text(request_text):
+    tool = mk_finding("a.py", 3, rule="py.sqli", title="SQL injection")
+    out = summary(mk_review(change_request=request_text), None, [tool])
+    section = _draft_section(out)
+    assert section.strip(), "Requested changes must never be empty"
+    assert "> Please address the following before this can be merged:" in section
+    assert "> - a.py:3 — SQL injection (py.sqli)" in section
+
+
+def test_ai_change_request_empty_after_neutralising_without_tool_findings():
+    out = summary(mk_review(change_request="codeguard:"), None, [])
+    assert _draft_section(out).strip() == "> No blocking issues were found by the automated checks."

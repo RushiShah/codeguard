@@ -750,3 +750,10 @@ def test_inline_deadline_stops_the_per_comment_fallback(session, pr, rev):
     assert [irows[f.fingerprint].status for f in fs] == ["posted", "failed", "failed",
                                                          "failed"]
     assert {irows[f.fingerprint].error for f in fs[1:]} == {"github: unavailable"}
+
+
+def test_module_has_no_assert_statements():
+    import ast
+
+    tree = ast.parse(inspect.getsource(poster_mod))
+    assert not [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]

@@ -44,7 +44,8 @@ _MENTION = re.compile(r"(?<![A-Za-z0-9_])@(?=[A-Za-z0-9_])|@(?=[0-9A-Fa-f]{7})")
 # An issue/PR cross reference (``#123``, ``owner/repo#123``).
 _ISSUE_REF = re.compile("#(?=[0-9])")
 _APPROVAL = re.compile(
-    _BS + "b(lgtm|approved|safe to merge|ready to merge)" + _BS + "b", re.IGNORECASE)
+    _BS + "b(lgtm|approved|safe[- ]to[- ]merge|ready to merge|good to merge"
+    "|looks good to me|ship it)" + _BS + "b", re.IGNORECASE)
 _BREAKS = re.compile("[" + chr(13) + chr(10) + chr(9) + "]+")
 # Any run of backslashes before a pipe collapses to exactly one: cmark-gfm pairs
 # backslashes, so a user backslash could otherwise unescape our pipe escape.
@@ -86,7 +87,7 @@ OVER_LIMIT = "over limit"
 WARN_UNKNOWN_ID = "unknown inline id ignored"
 WARN_LIMIT = "inline limit applied"
 WARN_NO_DRAFT = "no draft saved, using default text"
-WARN_APPROVAL = "ai text contains approval wording"
+WARN_APPROVAL = "draft text contains approval wording"
 
 
 @dataclass(frozen=True)
@@ -217,6 +218,11 @@ def default_draft_text(review: Review, findings: Sequence[Finding]) -> str:
     request = review.ai_change_request
     if review.ai_status == "done" and isinstance(request, str) and request.strip():
         return request
+    return _tool_draft_text(findings)
+
+
+def _tool_draft_text(findings: Sequence[Finding]) -> str:
+    """The deterministic draft: the in-diff tool-confirmed findings, else NO_BLOCKING_TEXT."""
     tool = _in_diff(findings, "tool_confirmed")
     if not tool:
         return NO_BLOCKING_TEXT
@@ -280,6 +286,10 @@ def render_summary(
     draft = neutralise(draft_body) if draft_body is not None else ""
     if not draft:
         draft = neutralise(default_draft_text(review, findings))
+    if not draft:
+        # The AI change request neutralised to nothing (e.g. only marker text): that is
+        # not "no blocking issues", so fall back to the tool findings' text.
+        draft = neutralise(_tool_draft_text(findings))
     rows = [_row(f) for f in _in_diff(findings, "tool_confirmed")]
     ai = [_ai_bullet(f) for f in _in_diff(findings, "ai_suspected")]
     marker = f"<!-- codeguard:summary pr={int(number)} -->"
@@ -367,10 +377,11 @@ def _fingerprint(value: object) -> str:
 
 def _inline_body(f: Finding) -> str:
     label = f.tool if f.source == "tool_confirmed" else "AI-suspected (unverified)"
-    parts = [
-        _line(f"**{f.severity}** · {label} · {f.rule_id}", HEADER_MAX),
-        _line(f.title, TITLE_MAX),
-    ]
+    # The title goes in the header block behind a bold label, so it can never start a
+    # line: no fence, heading, quote, list or setext underline can open from it.
+    header = _line(f"**{f.severity}** · {label} · {f.rule_id}", HEADER_MAX)
+    title = _line(f.title, TITLE_MAX)
+    parts = [header + (_NL + "**Title:** " + title if title else "")]
     why = f.why if isinstance(f.why, str) and f.why.strip() else f.description
     detail = _clip(neutralise(why), WHY_MAX)
     if detail:
