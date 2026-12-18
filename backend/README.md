@@ -664,6 +664,10 @@ cases use a classic personal access token with the `repo` scope. Be aware that i
 every repository you can access, with full write access, so keep it out of anything but
 `backend/.env`.
 
+**Upgrading.** The inline comment format changed (the title now sits behind a
+`**Title:**` label), so a post approved before that change fails with `preview changed`:
+open the preview again and approve the new hash.
+
 **Double lock.** A post needs both the setting and your approval of a preview hash. The hash
 covers the summary text and the selected inline comments. Approve the preview you saw:
 editing the draft or changing the selection requires a new preview and a new approval (the
@@ -747,7 +751,8 @@ job never changes the revision or the review. Job `last_error` values:
 | `bad payload` | the job's payload is malformed | no |
 | `github token not configured` | `GITHUB_TOKEN` is empty in the worker | no |
 | `internal error` | any unexpected error, a database error included | no |
-| `interrupted` | the worker stopped mid-post (killed, crashed, laptop asleep past the 900 s lease) | no: never re-run |
+| `interrupted` | the worker was killed or crashed mid-post and the 900 s lease expired | no: never re-run |
+| `lock timeout, attempts exhausted` | the job's lease expired on its last allowed attempt | no |
 | `github: rate limited` / `github: unavailable` | GitHub asked us to wait, at the head check or the summary (before any inline write) | yes, with backoff (3 attempts) |
 
 An inline comment error does not fail the job: the row is stored `failed` with
@@ -773,8 +778,10 @@ comments are left behind: delete them by hand.
 **Known risk.** The job commits its rows once, after the GitHub writes. Some events can
 leave GitHub ahead of our rows:
 
-- the worker is killed mid-post (`start.ps1` stops it with `taskkill /F`; a crash or laptop
-  sleep has the same effect). The job then shows `interrupted` once its lease runs out.
+- the worker is killed or crashes mid-post (`start.ps1` stops it with `taskkill /F`). The
+  job then shows `interrupted` once its 900 s lease runs out. (A laptop that only sleeps
+  does not cause this with a single worker: the same worker wakes up and either finishes
+  the job or gets a failed request.)
 - a final failure after the writes, for example a database error at the commit, which ends
   the job as `internal error`.
 - an ambiguous timeout: the request reached GitHub but no answer came back.

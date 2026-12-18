@@ -492,7 +492,9 @@ def run_one(
     with session_factory() as session:
         job = claim_next(session, now=now, lock_timeout_s=JOB_LEASE_S)
         if job is None:
-            session.rollback()
+            # Commit, not roll back: claim_next may have failed stale jobs on its way
+            # ("interrupted", "lock timeout, attempts exhausted"); those marks must stick.
+            session.commit()
             return False
         claim = _Claim(job.id, job.kind, dict(job.payload or {}), job.locked_at, job.attempts)
         session.commit()  # make the claim visible to other workers

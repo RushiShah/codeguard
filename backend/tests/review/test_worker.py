@@ -1772,3 +1772,61 @@ def test_post_commit_failure_after_handler_is_final(sf, store, monkeypatch):
     job = post_job(sf)
     assert (job.status, job.attempts, job.last_error) == ("failed", 1, "internal error")
     assert revision_state(sf, rid) == ("ready", None, None)
+
+
+# ---- stale running jobs found with an otherwise empty queue (run_one commits marks) ----
+
+def stale_running(sf, kind, key, payload=None, attempts=1, max_attempts=3):
+    with sf() as s:
+        seed_project(s, name=f"p-{key}", enabled=False)
+        job = enqueue(s, kind, key, payload or {}, run_after=past())
+        job.status = "running"
+        job.attempts = attempts
+        job.max_attempts = max_attempts
+        job.locked_at = NOW - timedelta(hours=1)
+        s.commit()
+        return job.id
+
+
+def job_row(sf, jid):
+    with sf() as s:
+        return s.get(Job, jid)
+
+
+def test_stale_post_job_with_empty_queue_is_marked_interrupted_and_persists(sf, store):
+    jid = stale_running(sf, "post_review", "post:pr-x")
+    out, seen = run(sf, store, ClosingApi(error=AssertionError("must not run")))
+    assert out is False and seen == []
+    job = job_row(sf, jid)
+    assert (job.status, job.last_error, job.locked_at, job.attempts) == (
+        "failed", "interrupted", None, 1)
+    # The per-pull-request slot is free: a new approval can be queued.
+    with sf() as s:
+        assert enqueue(s, "post_review", "post:pr-x", {}) is not None
+        s.commit()
+    # A second pass leaves the failed job alone.
+    assert run(sf, store)[0] is True  # the new job runs (conftest stub)
+    assert job_row(sf, jid).status == "failed"
+
+
+def test_stale_exhausted_job_with_empty_queue_persists_its_failure(sf, store):
+    jid = stale_running(sf, "poll_project", "exhausted", attempts=3, max_attempts=3)
+    out, _ = run(sf, store)
+    assert out is False
+    job = job_row(sf, jid)
+    assert (job.status, job.last_error, job.locked_at) == (
+        "failed", "lock timeout, attempts exhausted", None)
+
+
+def test_stale_job_with_attempts_left_is_still_reclaimed_and_run(sf, store):
+    with sf() as s:
+        p = seed_project(s, enabled=False)
+        job = enqueue(s, "poll_project", str(p.id), {"project_id": str(p.id)},
+                      run_after=past())
+        job.status, job.attempts, job.locked_at = "running", 1, NOW - timedelta(hours=1)
+        s.commit()
+        jid = job.id
+    out, _ = run(sf, store, FakeApi(error=AssertionError("disabled project: no call")))
+    assert out is True
+    job = job_row(sf, jid)
+    assert (job.status, job.attempts, job.last_error) == ("done", 2, None)
