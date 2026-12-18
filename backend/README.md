@@ -743,6 +743,18 @@ An inline comment error does not fail the job: the row is stored `failed` with
 The inline step also stops starting new writes after 600 s of wall time (the job lease is
 900 s): the rest are stored `failed` with `github: unavailable` and the job finishes.
 
+**Live test (opt-in).** `tests/review/post/test_live_post.py` is the one check that verifies
+the real GitHub write path; until it is run the path is UNVERIFIED. Run it against a
+**scratch repository** and pull request, with a token that has `Pull requests: Read and write`
+(`GITHUB_TOKEN` in `backend/.env`): `CG_LIVE_GITHUB_WRITE=1 CG_LIVE_GITHUB_REPO=owner/scratch
+CG_LIVE_GITHUB_PR=1 .venv/Scripts/python -W error -m pytest -q
+tests/review/post/test_live_post.py`. It creates and then edits one issue comment (containing
+`<!-- codeguard:summary pr=N -->` and "CodeGuard live check (safe to delete)") and tries one
+inline comment outside the diff, which GitHub must refuse. With `CG_LIVE_GITHUB_PATH` and
+`CG_LIVE_GITHUB_LINE` (a line changed in that PR) it also posts one inline review comment
+(marker `<!-- codeguard:finding fp=livecheck -->`) to learn whether GitHub accepts an empty
+review body. The comments are left behind: delete them by hand.
+
 **Known risk.** The job commits its rows once, after the GitHub writes. A crash between a
 GitHub write and that commit, a final failure after the writes (for example a database
 error at the commit, which ends the job as `internal error`), or an ambiguous timeout (the
@@ -758,8 +770,8 @@ being recorded can appear twice. The summary comment self-heals through its mark
 - The summary comment shows only the newest posted revision.
 - No posting for ZIP projects.
 - The live path is UNVERIFIED: GitHub's write endpoints have only been exercised against
-  fakes. It stays unverified until the owner runs the opt-in live test (Task 7 will add
-  `tests/review/post/test_live_post.py`, run with `CG_LIVE_GITHUB_WRITE=1`).
+  fakes. It stays unverified until the owner runs the opt-in live test (see **Live test
+  (opt-in)** above).
 - `last_job.updated_at` is the job's `run_after` (when its latest attempt was or is due):
   jobs have no separate update timestamp.
 
