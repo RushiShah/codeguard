@@ -1461,3 +1461,372 @@ def test_preflight_default_ai_times_fit_in_job_lease():
 @pytest.mark.parametrize("provider", ["", "   "])
 def test_preflight_ignores_ai_times_when_ai_disabled(provider):
     assert _preflight(ai_settings(ai_provider=provider, ai_timeout_seconds=5000)) == 0
+
+
+# ---- post_review ----
+
+PHASH = "c" * 64
+
+
+def queue_post(sf, payload=None, rid=None):
+    """A ready revision and a post_review job for it; returns the revision id."""
+    with sf() as s:
+        if rid is None:
+            r = seed_revision(s, status="ready")
+            rid = r.id
+            pr_id = r.pull_request_id
+        else:
+            pr_id = s.get(PullRequestRevision, rid).pull_request_id
+        if payload is None:
+            payload = {"revision_id": str(rid), "preview_hash": PHASH, "inline_ids": []}
+        enqueue(s, "post_review", f"post:{pr_id}", payload, run_after=past())
+        s.commit()
+    return rid
+
+
+def use_post(monkeypatch, result=None, error=None):
+    """Replace the worker's post_review; records (revision id, api, hash, inline ids)."""
+    from app import worker
+    from app.review.post.poster import PostResult
+
+    calls = []
+
+    def fake(session, revision, api, settings, *, approved_hash, inline_ids):
+        calls.append((revision.id, api, approved_hash, inline_ids))
+        if error is not None:
+            raise error
+        return result or PostResult("created", 0, 0, 0)
+
+    monkeypatch.setattr(worker, "post_review", fake)
+    return calls
+
+
+class ClosingApi(FakeApi):
+    closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+def post_job(sf):
+    return job_of(sf, "post_review")
+
+
+def revision_state(sf, rid):
+    with sf() as s:
+        r = s.get(PullRequestRevision, rid)
+        return r.status, r.error, r.snapshot_id
+
+
+def test_post_handler_is_registered():
+    from app import worker
+
+    assert worker._HANDLERS["post_review"] is worker._handle_post
+
+
+def test_conftest_stub_replaces_post_review_by_default():
+    from app import worker
+    from app.review.post import poster
+
+    assert worker.post_review is not poster.post_review
+
+
+def test_conftest_post_stub_writes_nothing(sf, store):
+    queue_post(sf)
+    api = ClosingApi(error=AssertionError("the stub must not call GitHub"))
+    run(sf, store, api)
+    job = post_job(sf)
+    assert (job.status, job.attempts, job.last_error) == ("done", 1, None)
+
+
+def test_post_job_calls_post_review_with_the_payload(sf, store, monkeypatch):
+    import uuid as _uuid
+
+    ids = [str(_uuid.uuid4()), str(_uuid.uuid4())]
+    with sf() as s:
+        r = seed_revision(s, status="ready")
+        rid = r.id
+        s.commit()
+    queue_post(sf, {"revision_id": str(rid), "preview_hash": PHASH, "inline_ids": ids}, rid)
+    calls = use_post(monkeypatch)
+    api = ClosingApi()
+    out, seen = run(sf, store, api)
+    assert out is True and seen == [TOKEN]
+    [(got_rid, got_api, got_hash, got_ids)] = calls
+    assert got_rid == rid and got_api is api and got_hash == PHASH
+    assert sorted(map(str, got_ids)) == sorted(ids)
+    assert all(isinstance(i, _uuid.UUID) for i in got_ids)
+    assert api.closed == 1
+    job = post_job(sf)
+    assert (job.status, job.attempts, job.last_error) == ("done", 1, None)
+    assert revision_state(sf, rid) == ("ready", None, None)
+
+
+def _refusals():
+    from app.review.post.poster import REFUSAL_MESSAGES
+
+    return sorted(REFUSAL_MESSAGES)
+
+
+@pytest.mark.parametrize("slug", _refusals())
+def test_post_refusal_fails_without_retry_with_fixed_message(sf, store, monkeypatch, slug):
+    from app.review.post.poster import REFUSAL_MESSAGES, PostRefused
+
+    rid = queue_post(sf)
+    use_post(monkeypatch, error=PostRefused(slug))
+    run(sf, store, ClosingApi())
+    job = post_job(sf)
+    assert (job.status, job.attempts) == ("failed", 1)
+    assert job.last_error == REFUSAL_MESSAGES[slug]
+    assert job.locked_at is None
+    assert revision_state(sf, rid) == ("ready", None, None)
+
+
+def _final_post_errors():
+    from sqlalchemy.exc import NoResultFound, OperationalError
+
+    from app.review.github_api import GitHubPermissionDenied, GitHubRejected
+
+    return [
+        (GitHubPermissionDenied("denied " + TOKEN), "github: write permission missing"),
+        (GitHubAuthError("bad " + TOKEN), "github: authentication failed"),
+        (GitHubRejected("422 " + TOKEN), "github: rejected"),
+        (ValueError("body too long " + TOKEN), "github: rejected"),
+        (GitHubNotFound("gone " + TOKEN), "github: not found"),
+        (LookupError("no review " + TOKEN), "not found"),
+        (NoResultFound("no row " + TOKEN), "not found"),
+        (RuntimeError("boom " + TOKEN), "internal error"),
+        (OperationalError("UPDATE x", {}, Exception("db gone " + TOKEN)), "internal error"),
+        (TypeError("x " + TOKEN), "internal error"),
+    ]
+
+
+@pytest.mark.parametrize(("exc", "text"), _final_post_errors())
+def test_post_permanent_errors_fail_without_retry(sf, store, monkeypatch, exc, text):
+    rid = queue_post(sf)
+    use_post(monkeypatch, error=exc)
+    run(sf, store, ClosingApi())
+    job = post_job(sf)
+    assert (job.status, job.attempts, job.last_error) == ("failed", 1, text)
+    assert job.max_attempts == 3  # left alone
+    assert revision_state(sf, rid) == ("ready", None, None)
+
+
+@pytest.mark.parametrize(
+    ("exc", "text"),
+    [(GitHubRateLimited("x " + TOKEN), "github: rate limited"),
+     (GitHubUnavailable("x " + TOKEN), "github: unavailable")],
+)
+def test_post_transient_errors_retry_with_backoff(sf, store, monkeypatch, exc, text):
+    rid = queue_post(sf)
+    use_post(monkeypatch, error=exc)
+    before = datetime.now(timezone.utc)
+    run(sf, store, ClosingApi())
+    job = post_job(sf)
+    assert (job.status, job.attempts, job.last_error) == ("queued", 1, text)
+    assert job.run_after >= before + timedelta(seconds=119)
+    assert TOKEN not in job.last_error
+    assert revision_state(sf, rid) == ("ready", None, None)
+
+
+def test_post_transient_errors_fail_once_attempts_are_exhausted(sf, store, monkeypatch):
+    rid = queue_post(sf)
+    with sf() as s:
+        s.scalars(sa.select(Job)).one().max_attempts = 1
+        s.commit()
+    use_post(monkeypatch, error=GitHubRateLimited("x"))
+    run(sf, store, ClosingApi())
+    job = post_job(sf)
+    assert (job.status, job.attempts, job.last_error) == ("failed", 1, "github: rate limited")
+    assert revision_state(sf, rid) == ("ready", None, None)
+
+
+def test_post_job_for_missing_revision_fails_not_found(sf, store, monkeypatch):
+    import uuid as _uuid
+
+    with sf() as s:
+        seed_project(s)
+        enqueue(s, "post_review", "post:x", {
+            "revision_id": str(_uuid.uuid4()), "preview_hash": PHASH, "inline_ids": [],
+        }, run_after=past())
+        s.commit()
+    calls = use_post(monkeypatch)
+    out, seen = run(sf, store, ClosingApi())
+    assert out is True and calls == [] and seen == []
+    job = post_job(sf)
+    assert (job.status, job.attempts, job.last_error) == ("failed", 1, "not found")
+
+
+def _bad_payloads():
+    import uuid as _uuid
+
+    rid = "REV"
+    ok = str(_uuid.uuid4())
+    return [
+        {"preview_hash": PHASH, "inline_ids": []},
+        {"revision_id": None, "preview_hash": PHASH, "inline_ids": []},
+        {"revision_id": 5, "preview_hash": PHASH, "inline_ids": []},
+        {"revision_id": "not-a-uuid", "preview_hash": PHASH, "inline_ids": []},
+        {"revision_id": rid, "inline_ids": []},
+        {"revision_id": rid, "preview_hash": 5, "inline_ids": []},
+        {"revision_id": rid, "preview_hash": "c" * 63, "inline_ids": []},
+        {"revision_id": rid, "preview_hash": "g" * 64, "inline_ids": []},
+        {"revision_id": rid, "preview_hash": PHASH},
+        {"revision_id": rid, "preview_hash": PHASH, "inline_ids": None},
+        {"revision_id": rid, "preview_hash": PHASH, "inline_ids": ok},
+        {"revision_id": rid, "preview_hash": PHASH, "inline_ids": [ok, "nope"]},
+        {"revision_id": rid, "preview_hash": PHASH, "inline_ids": [ok, 7]},
+        {"revision_id": rid, "preview_hash": PHASH,
+         "inline_ids": [str(_uuid.uuid4()) for _ in range(101)]},
+    ]
+
+
+@pytest.mark.parametrize("payload", _bad_payloads())
+def test_post_bad_payload_fails_without_retry(sf, store, monkeypatch, payload):
+    with sf() as s:
+        r = seed_revision(s, status="ready")
+        rid = r.id
+        s.commit()
+    payload = {k: (str(rid) if v == "REV" else v) for k, v in payload.items()}
+    queue_post(sf, payload, rid)
+    calls = use_post(monkeypatch)
+    out, seen = run(sf, store, ClosingApi())
+    assert out is True and calls == [] and seen == []
+    job = post_job(sf)
+    assert (job.status, job.attempts, job.last_error) == ("failed", 1, "bad payload")
+    assert revision_state(sf, rid) == ("ready", None, None)
+
+
+def test_post_payload_with_100_ids_is_accepted(sf, store, monkeypatch):
+    import uuid as _uuid
+
+    with sf() as s:
+        r = seed_revision(s, status="ready")
+        rid = r.id
+        s.commit()
+    ids = [str(_uuid.uuid4()) for _ in range(100)]
+    queue_post(sf, {"revision_id": str(rid), "preview_hash": PHASH, "inline_ids": ids}, rid)
+    calls = use_post(monkeypatch)
+    run(sf, store, ClosingApi())
+    assert len(calls) == 1 and len(calls[0][3]) == 100
+    assert post_job(sf).status == "done"
+
+
+def test_post_classification_does_not_change_other_kinds():
+    from sqlalchemy.exc import NoResultFound, OperationalError
+
+    from app.review.github_api import GitHubRejected
+    from app.worker import _classify
+
+    assert _classify(ValueError("x"))[0] == "ValueError"
+    assert _classify(LookupError("x"))[0] == "LookupError"
+    assert _classify(NoResultFound("x"))[0] == "NoResultFound"
+    assert _classify(GitHubNotFound("x"))[2] is False
+    assert _classify(GitHubRejected("x"))[:1] == ("ingest: failed",)
+    assert _classify(RuntimeError("x")) == ("RuntimeError", "ingest: failed", False)
+    db = OperationalError("UPDATE x", {}, Exception("gone"))
+    assert _classify(db) == ("OperationalError", "ingest: failed", False)
+    for kind in ("poll_project", "ingest_revision", "analyze_revision", "run_tools",
+                 "review_revision"):
+        assert _classify(RuntimeError("x"), kind) == ("RuntimeError", "ingest: failed", False)
+        assert _classify(db, kind)[2] is False
+        assert _classify(ValueError("x"), kind)[0] == "ValueError"
+    # post_review: the retry classes stay retryable; everything else is final.
+    assert _classify(GitHubRateLimited("x"), "post_review") == (
+        "github: rate limited", "github: rate limited", False)
+    assert _classify(GitHubUnavailable("x"), "post_review")[2] is False
+    assert _classify(GitHubAuthError("x"), "post_review")[0] == (
+        "github: authentication failed")
+    assert _classify(RuntimeError("x"), "post_review")[:1] == ("internal error",)
+    assert _classify(db, "post_review")[2] is True
+
+
+def test_worker_announces_enabled_github_posting(caplog):
+    from app.worker import _announce
+
+    with caplog.at_level(logging.INFO, logger="app.worker"):
+        _announce(Settings(github_token=TOKEN, github_write_enabled=True))
+    assert [r.getMessage() for r in caplog.records] == ["GitHub posting is ENABLED"]
+    assert TOKEN not in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.worker"):
+        _announce(Settings(github_token=TOKEN, github_write_enabled=False))
+    assert caplog.records == []
+
+
+def test_post_commit_failure_after_handler_is_final(sf, store, monkeypatch):
+    """A database error at the job's commit (after GitHub writes) must not retry: a retry
+    would post the inline comments again with no human action."""
+    from sqlalchemy.exc import OperationalError
+
+    from app import worker
+
+    rid = queue_post(sf)
+    use_post(monkeypatch)
+
+    def broken_complete(session, job):
+        raise OperationalError("UPDATE jobs", {}, Exception("db gone " + TOKEN))
+
+    monkeypatch.setattr(worker, "complete", broken_complete)
+    run(sf, store, ClosingApi())
+    job = post_job(sf)
+    assert (job.status, job.attempts, job.last_error) == ("failed", 1, "internal error")
+    assert revision_state(sf, rid) == ("ready", None, None)
+
+
+# ---- stale running jobs found with an otherwise empty queue (run_one commits marks) ----
+
+def stale_running(sf, kind, key, payload=None, attempts=1, max_attempts=3):
+    with sf() as s:
+        seed_project(s, name=f"p-{key}", enabled=False)
+        job = enqueue(s, kind, key, payload or {}, run_after=past())
+        job.status = "running"
+        job.attempts = attempts
+        job.max_attempts = max_attempts
+        job.locked_at = NOW - timedelta(hours=1)
+        s.commit()
+        return job.id
+
+
+def job_row(sf, jid):
+    with sf() as s:
+        return s.get(Job, jid)
+
+
+def test_stale_post_job_with_empty_queue_is_marked_interrupted_and_persists(sf, store):
+    jid = stale_running(sf, "post_review", "post:pr-x")
+    out, seen = run(sf, store, ClosingApi(error=AssertionError("must not run")))
+    assert out is False and seen == []
+    job = job_row(sf, jid)
+    assert (job.status, job.last_error, job.locked_at, job.attempts) == (
+        "failed", "interrupted", None, 1)
+    # The per-pull-request slot is free: a new approval can be queued.
+    with sf() as s:
+        assert enqueue(s, "post_review", "post:pr-x", {}) is not None
+        s.commit()
+    # A second pass leaves the failed job alone.
+    assert run(sf, store)[0] is True  # the new job runs (conftest stub)
+    assert job_row(sf, jid).status == "failed"
+
+
+def test_stale_exhausted_job_with_empty_queue_persists_its_failure(sf, store):
+    jid = stale_running(sf, "poll_project", "exhausted", attempts=3, max_attempts=3)
+    out, _ = run(sf, store)
+    assert out is False
+    job = job_row(sf, jid)
+    assert (job.status, job.last_error, job.locked_at) == (
+        "failed", "lock timeout, attempts exhausted", None)
+
+
+def test_stale_job_with_attempts_left_is_still_reclaimed_and_run(sf, store):
+    with sf() as s:
+        p = seed_project(s, enabled=False)
+        job = enqueue(s, "poll_project", str(p.id), {"project_id": str(p.id)},
+                      run_after=past())
+        job.status, job.attempts, job.locked_at = "running", 1, NOW - timedelta(hours=1)
+        s.commit()
+        jid = job.id
+    out, _ = run(sf, store, FakeApi(error=AssertionError("disabled project: no call")))
+    assert out is True
+    job = job_row(sf, jid)
+    assert (job.status, job.attempts, job.last_error) == ("done", 2, None)

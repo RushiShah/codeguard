@@ -86,6 +86,21 @@ def _no_review_in_worker(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_post_in_worker(monkeypatch):
+    """The worker's post_review job posts nothing and makes no GitHub call: it is a
+    deterministic stub that reports an unchanged summary (queue-draining tests then see the
+    job finish). Tests that need the real posting monkeypatch ``app.worker.post_review``
+    themselves, with the real function and a fake API."""
+    from app import worker
+    from app.review.post.poster import PostResult
+
+    def stub(session, revision, api, settings, *, approved_hash, inline_ids):
+        return PostResult("unchanged", 0, 0, 0)
+
+    monkeypatch.setattr(worker, "post_review", stub)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_llm_provider(monkeypatch):
     """No test reaches a real LLM: the provider factory raises unless a test overrides it
     (``monkeypatch.setattr(app.review.ai.provider, "get_provider", ...)``). Production code
@@ -96,6 +111,69 @@ def _no_real_llm_provider(monkeypatch):
         raise AssertionError("real provider requested in a test")
 
     monkeypatch.setattr(provider, "get_provider", refuse)
+
+
+# Every GitHubApi method that can change something on GitHub. ``_send`` is the one helper
+# all writes go through, so guarding it too also covers any write added later.
+GITHUB_WRITE_METHODS = (
+    "create_issue_comment",
+    "update_issue_comment",
+    "create_pull_review",
+    "create_pull_comment",
+    "_send",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_github_writes(monkeypatch):
+    """No test writes to GitHub by accident: every write method of ``GitHubApi`` (listed in
+    ``GITHUB_WRITE_METHODS``) raises ``AssertionError`` on the class itself, whatever
+    transport or token the instance has. Reads are not guarded (their tests use fake
+    transports).
+
+    To test the real write methods against a fake transport, a test opts out explicitly by
+    requesting the ``real_github_writes`` fixture (or ``pytest.mark.usefixtures`` on a
+    module). The opt-out lasts for that one test only: monkeypatch undoes it afterwards.
+
+    Below ``_send``, the shared ``_request`` is wrapped too: any HTTP method other than GET
+    raises the same ``AssertionError``, so a future write that skips ``_send`` is caught."""
+    from app.review.github_api import GitHubApi
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("real GitHub write attempted in a test")
+
+    for name in GITHUB_WRITE_METHODS:
+        monkeypatch.setattr(GitHubApi, name, refuse)
+
+    real_request = _ORIGINAL_GITHUB_REQUEST
+
+    def get_only(self, method, *args, **kwargs):
+        if method != "GET":
+            refuse()
+        return real_request(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(GitHubApi, "_request", get_only)
+
+
+@pytest.fixture
+def real_github_writes(_no_real_github_writes, monkeypatch):
+    """Lift the write guard for one test: put back the original methods (as they were
+    defined on the class at import time). Use only with a fake transport."""
+    from app.review.github_api import GitHubApi
+
+    for name in GITHUB_WRITE_METHODS:
+        monkeypatch.setattr(GitHubApi, name, _ORIGINAL_GITHUB_WRITES[name])
+    monkeypatch.setattr(GitHubApi, "_request", _ORIGINAL_GITHUB_REQUEST)
+
+
+def _capture_github_writes() -> tuple[dict, object]:
+    from app.review.github_api import GitHubApi
+
+    return {name: vars(GitHubApi)[name] for name in GITHUB_WRITE_METHODS}, vars(GitHubApi)["_request"]
+
+
+# Captured at conftest import, before any fixture patches the class.
+_ORIGINAL_GITHUB_WRITES, _ORIGINAL_GITHUB_REQUEST = _capture_github_writes()
 
 
 @pytest.fixture

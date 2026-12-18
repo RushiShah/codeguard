@@ -166,3 +166,42 @@ def test_concurrent_sessions_claim_different_jobs(engine):
             s.execute(sa.delete(Job).where(Job.organization_id == org_id))
             s.execute(sa.delete(Organization).where(Organization.id == org_id))
             s.commit()
+
+
+def test_stale_running_post_job_is_failed_interrupted_not_reclaimed(session):
+    """A worker killed mid-post may have written to GitHub without recording it: a re-run
+    would post every inline comment again, so a stale post job is never re-run."""
+    enqueue(session, "post_review", "post:pr1", {}, run_after=NOW - timedelta(hours=1))
+    j = claim_next(session, now=NOW, lock_timeout_s=900)
+    assert j.kind == "post_review" and j.attempts == 1
+    assert claim_next(session, now=NOW + timedelta(seconds=901), lock_timeout_s=900) is None
+    assert (j.status, j.last_error, j.locked_at, j.attempts) == ("failed", "interrupted", None, 1)
+    # The per-pull-request dedupe slot is free again: a new approval can be queued.
+    again = enqueue(session, "post_review", "post:pr1", {})
+    assert again is not None and again.status == "queued"
+
+
+def test_stale_post_job_is_skipped_to_find_the_next_job(session):
+    enqueue(session, "post_review", "post:pr1", {}, run_after=NOW - timedelta(hours=2))
+    dead = claim_next(session, now=NOW - timedelta(hours=1))
+    enqueue(session, "poll_project", "ok", {}, run_after=NOW)
+    got = claim_next(session, now=NOW + timedelta(hours=1), lock_timeout_s=900)
+    assert got.dedupe_key == "ok"
+    assert (dead.status, dead.last_error) == ("failed", "interrupted")
+
+
+def test_fresh_running_post_job_is_left_alone(session):
+    enqueue(session, "post_review", "post:pr1", {}, run_after=NOW - timedelta(hours=1))
+    j = claim_next(session, now=NOW, lock_timeout_s=900)
+    assert claim_next(session, now=NOW + timedelta(seconds=899), lock_timeout_s=900) is None
+    assert j.status == "running" and j.last_error is None
+
+
+@pytest.mark.parametrize("kind", ["poll_project", "ingest_revision", "analyze_revision",
+                                  "run_tools", "review_revision"])
+def test_stale_running_job_of_other_kinds_is_still_reclaimed(session, kind):
+    enqueue(session, kind, "k1", {}, run_after=NOW - timedelta(hours=1))
+    j = claim_next(session, now=NOW, lock_timeout_s=900)
+    again = claim_next(session, now=NOW + timedelta(seconds=901), lock_timeout_s=900)
+    assert again is j and again.attempts == 2 and again.status == "running"
+    assert again.last_error is None
