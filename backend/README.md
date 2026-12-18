@@ -753,7 +753,9 @@ tests/review/post/test_live_post.py`. It creates and then edits one issue commen
 inline comment outside the diff, which GitHub must refuse. With `CG_LIVE_GITHUB_PATH` and
 `CG_LIVE_GITHUB_LINE` (a line changed in that PR) it also posts one inline review comment
 (marker `<!-- codeguard:finding fp=livecheck -->`) to learn whether GitHub accepts an empty
-review body. The comments are left behind: delete them by hand.
+review body. A fifth test sends a deliberately invalid token and needs network access but no
+repository. The token in `backend/.env` must be write-capable for the scratch repository. The
+comments are left behind: delete them by hand.
 
 **Known risk.** The job commits its rows once, after the GitHub writes. A crash between a
 GitHub write and that commit, a final failure after the writes (for example a database

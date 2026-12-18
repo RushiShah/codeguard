@@ -31,6 +31,11 @@ What each test writes:
 5. ``test_invalid_token_maps_to_auth_error``: nothing written (``GET /user`` with a
    deliberately invalid token); needs network but no valid token, repository or PR.
 
+Test 3 records which exception GitHub answered with as the report property
+``outside_diff_exception``; read it with ``--junitxml=live.xml -o junit_family=xunit1``
+(the default xunit2 family cannot hold properties and pytest warns, which ``-W error``
+turns into an error).
+
 The suite-wide autouse guard (``tests/conftest.py``) makes every ``GitHubApi`` write raise.
 These tests lift it for themselves only, through the ``real_github_writes`` fixture, which
 monkeypatch undoes after each test: every other test stays protected. Collection reads no
@@ -40,6 +45,7 @@ The fake token is assembled at runtime so no token-shaped literal sits in the so
 """
 
 import os
+import re
 
 import pytest
 
@@ -68,12 +74,13 @@ def live_env():
     pr_text = os.environ.get("CG_LIVE_GITHUB_PR", "")
     if not repo or not pr_text:
         pytest.skip("set CG_LIVE_GITHUB_REPO (owner/name) and CG_LIVE_GITHUB_PR (a number)")
-    try:
-        number = int(pr_text)
-    except ValueError:
-        pytest.skip("CG_LIVE_GITHUB_PR must be a pull request number")
-    if number < 1:
-        pytest.skip("CG_LIVE_GITHUB_PR must be a pull request number")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or any(
+        part in (".", "..") for part in repo.split("/")
+    ):
+        pytest.skip("CG_LIVE_GITHUB_REPO must look like owner/name")
+    if not re.fullmatch(r"[0-9]{1,9}", pr_text) or int(pr_text) < 1:
+        pytest.skip("CG_LIVE_GITHUB_PR must be a positive pull request number")
+    number = int(pr_text)
     try:
         token = Settings().github_token
     except Exception:
@@ -113,19 +120,18 @@ def test_summary_comment_roundtrip(api, live_env):
 
     found = [c for c in _find_by_marker(api, repo, number, marker, login) if c.id == cid]
     assert len(found) == 1, f"created comment {cid} not found by marker and author"
-    assert found[0].body == body or marker in found[0].body
+    assert found[0].body.replace("\r\n", "\n") == body
 
     new_body = f"{LIVE_TEXT} (edited)\n\n{marker}"
     api.update_issue_comment(repo, cid, new_body)
 
     again = [c for c in _find_by_marker(api, repo, number, marker, login) if c.id == cid]
     assert len(again) == 1, f"edited comment {cid} no longer found by marker and author"
-    assert "(edited)" in again[0].body
-    assert again[0].body != found[0].body
+    assert again[0].body.replace("\r\n", "\n") == new_body
     assert again[0].id == cid
 
 
-def test_inline_outside_diff_is_rejected(api, live_env):
+def test_inline_outside_diff_is_rejected(api, live_env, record_property):
     repo, number = live_env["repo"], live_env["number"]
     head_sha = api.get_pull(repo, number).head_sha
     comment = InlineComment(
@@ -136,8 +142,10 @@ def test_inline_outside_diff_is_rejected(api, live_env):
     try:
         created = api.create_pull_comment(repo, number, head_sha, comment)
     except (GitHubRejected, GitHubNotFound) as exc:
-        # Prints which one GitHub really answers (422 rejected or 404 not found); run with -s.
-        print(f"live behaviour: outside-diff inline comment -> {type(exc).__name__}")
+        # Records which one GitHub really answers (422 rejected or 404 not found); see the
+        # module docstring for how to read it.
+        assert isinstance(exc, (GitHubRejected, GitHubNotFound)), type(exc).__name__
+        record_property("outside_diff_exception", type(exc).__name__)
         return
     pytest.fail(
         f"GitHub ACCEPTED an inline comment on a file outside the PR: comment id {created} "
@@ -154,16 +162,24 @@ def test_empty_body_review_with_inline_comment(api, live_env):
     and one inline comment? Leaves ONE inline comment behind (marker
     ``<!-- codeguard:finding fp=livecheck -->``): delete it by hand."""
     repo, number = live_env["repo"], live_env["number"]
-    path = os.environ["CG_LIVE_GITHUB_PATH"]
-    try:
-        line = int(os.environ["CG_LIVE_GITHUB_LINE"])
-    except ValueError:
-        pytest.skip("CG_LIVE_GITHUB_LINE must be a line number")
+    path = os.environ["CG_LIVE_GITHUB_PATH"].strip()
+    line_text = os.environ["CG_LIVE_GITHUB_LINE"].strip()
+    if not path:
+        pytest.skip("CG_LIVE_GITHUB_PATH is empty")
+    if not re.fullmatch(r"[0-9]{1,9}", line_text) or int(line_text) < 1:
+        pytest.skip("CG_LIVE_GITHUB_LINE must be a line number >= 1")
+    line = int(line_text)
     head_sha = api.get_pull(repo, number).head_sha
     comment = InlineComment(
         path, line, f"{LIVE_TEXT}\n\n<!-- codeguard:finding fp=livecheck -->"
     )
-    ids = api.create_pull_review(repo, number, head_sha, [comment])
+    try:
+        ids = api.create_pull_review(repo, number, head_sha, [comment])
+    except GitHubRejected:
+        pytest.fail(
+            "GitHub rejected the review with an EMPTY body (422): the empty-body question is "
+            "answered NO - create_pull_review must send a non-empty review body"
+        )
     assert isinstance(ids, list)  # [] means "created, ids unknown"; both are fine
 
 
