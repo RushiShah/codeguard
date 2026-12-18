@@ -358,8 +358,8 @@ _HANDLERS = {
 # ---- failure classification ----
 
 def _classify_post(exc: Exception) -> tuple[str, str, bool] | None:
-    """The post_review job's own classification (None: fall back to _classify). A refusal
-    or a permanent GitHub answer fails the job for good; rate limits and outages retry."""
+    """The post_review job's own classification (None: fall back to _classify). Only rate
+    limits and outages retry; every other failure, unexpected ones included, is final."""
     if isinstance(exc, PostRefused):
         return REFUSAL_MESSAGES[exc.category], "", True
     if isinstance(exc, _BadPayload):
@@ -372,7 +372,14 @@ def _classify_post(exc: Exception) -> tuple[str, str, bool] | None:
         return "github: not found", "", True
     if isinstance(exc, (LookupError, NoResultFound)):
         return "not found", "", True
-    return None
+    if isinstance(exc, (GitHubAuthError, GitHubRateLimited, GitHubUnavailable,
+                        _TokenNotConfigured, _UnknownKind)):
+        return None  # the shared classification (rate limits and outages retry)
+    # Anything else is final: it may come after GitHub writes (e.g. a database error at
+    # the commit), and a retry would post the inline comments again unasked. Rate limits
+    # and outages that propagate come from the head check or the summary step, before any
+    # inline write (post_review records inline errors itself).
+    return "internal error", "", True
 
 
 def _classify(exc: Exception, kind: str | None = None) -> tuple[str, str, bool]:

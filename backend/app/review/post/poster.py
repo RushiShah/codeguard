@@ -27,8 +27,11 @@ Order (no GitHub write happens before step 4):
    ``INLINE_CHUNK`` comments; a review GitHub rejects (422) falls back to one comment at a
    time. Inline errors never abort the job and never roll back the summary: a rejected
    comment is recorded ``failed``; a rate limit, outage, missing permission or missing pull
-   request marks every candidate not yet posted ``failed`` and stops. Failed rows are
-   retried by the next approval of the same preview; a ``posted`` row is never downgraded.
+   request marks every candidate not yet posted ``failed`` and stops. So does running out
+   of time: once more than ``INLINE_DEADLINE_S`` of wall time has passed since the inline
+   step began, no further write starts and the rest are ``failed`` ("github: unavailable"),
+   which keeps the job inside its lease. Failed rows are retried by the next approval of
+   the same preview; a ``posted`` row is never downgraded.
 
 Rows are written only after the GitHub write they record succeeded, so a failure never
 leaves a phantom ``posted`` row. Stored errors are fixed strings, never exception text.
@@ -42,8 +45,9 @@ window may be posted a second time on the next run. That is rare and accepted.
 import hashlib
 import hmac
 import logging
+import time
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -82,6 +86,8 @@ REFUSAL_MESSAGES = {
 
 SUMMARY_KEY = "summary"
 INLINE_CHUNK = 30
+# Wall time the inline step may spend before it stops starting writes (job lease 900 s).
+INLINE_DEADLINE_S = 600
 DEDUPE_KEY_MAX = 128
 
 ERR_REJECTED = "github: rejected"
@@ -270,9 +276,14 @@ class _InlineRows:
 
 
 def _post_one_by_one(api: GitHubApi, repo: str, number: int, head_sha: str,
-                     chunk: Sequence[_Pending], rows: _InlineRows) -> str | None:
+                     chunk: Sequence[_Pending], rows: _InlineRows,
+                     expired: Callable[[], bool]) -> str | None:
     """Per-comment fallback. Returns the stop error when posting must stop."""
     for i, p in enumerate(chunk):
+        if expired():
+            for q in chunk[i:]:
+                rows.failed_with(q, ERR_UNAVAILABLE)
+            return ERR_UNAVAILABLE
         try:
             cid = api.create_pull_comment(repo, number, head_sha, p.comment)
         except (GitHubRejected, ValueError):
@@ -295,9 +306,15 @@ def _post_inline(
     pr: PullRequest,
     repo: str,
     candidates: Sequence[InlineCandidate],
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[int, int, int]:
     if not candidates:
         return 0, 0, 0
+    started = clock()
+
+    def expired() -> bool:
+        return clock() - started > INLINE_DEADLINE_S
+
     ids = [c.finding_id for c in candidates]
     fingerprints = dict(session.execute(
         select(Finding.id, Finding.fingerprint).where(
@@ -327,12 +344,22 @@ def _post_inline(
     rows = _InlineRows(session, revision, pr, existing)
     chunks = [todo[i:i + INLINE_CHUNK] for i in range(0, len(todo), INLINE_CHUNK)]
     for n, chunk in enumerate(chunks):
+        if expired():
+            stop = ERR_UNAVAILABLE
+            for p in chunk:
+                rows.failed_with(p, stop)
+            for later in chunks[n + 1:]:
+                for p in later:
+                    rows.failed_with(p, stop)
+            session.flush()
+            break
         try:
             # GitHub returns ids in its own order: they are never matched by index.
             api.create_pull_review(repo, pr.number, revision.head_sha,
                                    [p.comment for p in chunk])
         except (GitHubRejected, ValueError):
-            stop = _post_one_by_one(api, repo, pr.number, revision.head_sha, chunk, rows)
+            stop = _post_one_by_one(api, repo, pr.number, revision.head_sha, chunk, rows,
+                                    expired)
         except (GitHubRateLimited, GitHubUnavailable, GitHubAuthError, GitHubNotFound) as exc:
             stop = _stop_error(exc)
             for p in chunk:
@@ -362,6 +389,7 @@ def post_review(
     *,
     approved_hash: str,
     inline_ids: Collection[uuid.UUID],
+    clock: Callable[[], float] | None = None,
 ) -> PostResult:
     """Post the approved preview of ``revision``. See the module docstring for the order."""
     if not settings.github_write_enabled:
@@ -392,7 +420,8 @@ def post_review(
 
     summary = _post_summary(session, api, revision, pr, repo, preview.summary_body)
     chosen = [c for c in preview.inline if c.selected and c.eligible]
-    posted, skipped, failed = _post_inline(session, api, revision, pr, repo, chosen)
+    posted, skipped, failed = _post_inline(session, api, revision, pr, repo, chosen,
+                                           clock or time.monotonic)
 
     log.info("post_review pr=%d summary=%s inline_posted=%d skipped=%d failed=%d",
              pr.number, summary, posted, skipped, failed)

@@ -676,3 +676,77 @@ def test_module_only_writes_through_the_injected_api():
     assert "GitHubApi(" not in src
     assert "httpx" not in src
     assert ".commit(" not in src
+
+
+# --- inline wall-time deadline ----------------------------------------------------------
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+    def jump(self, seconds):
+        def rule(*args):
+            self.t += seconds
+            return None
+        return rule
+
+
+def post_with_clock(session, rev, api, ids, clock, s=None):
+    s = s or settings()
+    h = approve(session, rev, ids, s).hash
+    return post_review(session, rev, api, s, approved_hash=h, inline_ids=ids, clock=clock)
+
+
+def test_inline_deadline_defaults_to_monotonic_and_600_s():
+    import time
+
+    assert poster_mod.INLINE_DEADLINE_S == 600
+    assert inspect.signature(post_review).parameters["clock"].default is None
+    assert inspect.signature(poster_mod._post_inline).parameters["clock"].default is (
+        time.monotonic)
+
+
+def test_inline_deadline_stops_further_chunks(session, pr, rev, monkeypatch):
+    monkeypatch.setattr(poster_mod, "INLINE_CHUNK", 10)
+    fs = many(session, rev, 25)
+    clock = FakeClock()
+    api = FakeApi()
+    api.fail["create_pull_review"] = clock.jump(601)
+    result = post_with_clock(session, rev, api, [f.id for f in fs], clock)
+    assert result == PostResult("created", 10, 0, 15)
+    assert [len(w[4]) for w in api.writes if w[0] == "create_pull_review"] == [10]
+    irows = inline_rows(session, pr)
+    statuses = [irows[f.fingerprint] for f in sorted(fs, key=lambda f: f.start_line)]
+    assert sorted(r.status for r in statuses) == ["failed"] * 15 + ["posted"] * 10
+    assert {r.error for r in statuses if r.status == "failed"} == {"github: unavailable"}
+    assert summary_row(session, pr).status == "posted"
+
+
+def test_inline_deadline_not_reached_at_exactly_600_s(session, pr, rev, monkeypatch):
+    monkeypatch.setattr(poster_mod, "INLINE_CHUNK", 10)
+    fs = many(session, rev, 25)
+    clock = FakeClock()
+    api = FakeApi()
+    api.fail["create_pull_review"] = clock.jump(300)
+    result = post_with_clock(session, rev, api, [f.id for f in fs], clock)
+    # 0 s, 300 s, 600 s: the third chunk still starts; nothing runs after it.
+    assert result == PostResult("created", 25, 0, 0)
+
+
+def test_inline_deadline_stops_the_per_comment_fallback(session, pr, rev):
+    fs = many(session, rev, 4)
+    clock = FakeClock()
+    api = FakeApi()
+    api.fail["create_pull_review"] = GitHubRejected("x")
+    api.fail["create_pull_comment"] = clock.jump(601)
+    result = post_with_clock(session, rev, api, [f.id for f in fs], clock)
+    assert result == PostResult("created", 1, 0, 3)
+    assert len([w for w in api.writes if w[0] == "create_pull_comment"]) == 1
+    irows = inline_rows(session, pr)
+    assert [irows[f.fingerprint].status for f in fs] == ["posted", "failed", "failed",
+                                                         "failed"]
+    assert {irows[f.fingerprint].error for f in fs[1:]} == {"github: unavailable"}

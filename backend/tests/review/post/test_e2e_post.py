@@ -182,13 +182,14 @@ def test_e2e_draft_preview_approve_post_and_repost(env, sf):
     assert tokens == [TOKEN]
     [job] = jobs(sf)
     assert (job.status, job.attempts, job.last_error) == ("done", 1, None)
-    names = [w[0] for w in api.writes]
-    assert names == ["create_issue_comment", "create_pull_review"]
+    assert api.names() == ["get_pull", "get_authenticated_login", "list_issue_comments",
+                           "create_issue_comment", "create_pull_review"]
     [summary_body] = [w[3] for w in api.writes if w[0] == "create_issue_comment"]
     assert summary_body == pv["summary_body"]
     assert "> Owner says:" in summary_body  # the draft is posted as a blockquote
     assert "@alice" not in summary_body and "<b>" not in summary_body
-    assert len(api.writes[1][4]) == 2  # two inline comments in one review
+    assert [x.line for x in api.writes[1][4]] == [3, 7]  # two inline comments, one review
+    assert api.writes[1][3] == HEAD
 
     posted = client.get(u(rid, "posted")).json()
     assert posted["summary"]["status"] == "posted"
@@ -201,10 +202,12 @@ def test_e2e_draft_preview_approve_post_and_repost(env, sf):
 
     # Re-approving the same preview after the job finished queues a no-op re-run.
     writes_before = list(api.writes)
+    calls_before = len(api.calls)
     r = approve(client, rid, pv["preview_hash"], [a, b])
     assert r.status_code == 202 and r.json()["job_id"] != job_id
     assert drain() == 1
     assert api.writes == writes_before
+    assert api.names()[calls_before:] == ["get_pull"]  # head check only
     assert [j.status for j in jobs(sf)] == ["done", "done"]
     with sf() as s:
         assert s.scalar(sa.select(sa.func.count()).select_from(PostedComment)) == 3
@@ -218,7 +221,10 @@ def test_e2e_draft_preview_approve_post_and_repost(env, sf):
     # Approving the new preview updates the same summary comment; no duplicate inline.
     pv2 = preview(client, rid, [a, b, c])
     assert approve(client, rid, pv2["preview_hash"], [a, b, c]).status_code == 202
+    calls_before = len(api.calls)
     assert drain() == 1
+    assert api.names()[calls_before:] == ["get_pull", "update_issue_comment",
+                                          "create_pull_review"]
     new = [w for w in api.writes if w not in writes_before]
     assert [w[0] for w in new] == ["update_issue_comment", "create_pull_review"]
     assert new[0][2] == posted["summary"]["github_comment_id"]
@@ -281,6 +287,8 @@ def test_e2e_rate_limit_on_summary_is_retried(env, sf):
     before = datetime.now(timezone.utc)
     client, rid, job = run_failing(env, sf, api)
     assert (job.status, job.attempts, job.last_error) == ("queued", 1, "github: rate limited")
+    assert api.names() == ["get_pull", "get_authenticated_login", "list_issue_comments",
+                           "create_issue_comment"]
     assert job.run_after > before
     assert job.run_after > datetime.now(timezone.utc)
     posted = client.get(u(rid, "posted")).json()

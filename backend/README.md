@@ -734,17 +734,22 @@ job never changes the revision or the review. Job `last_error` values:
 | `not found` | the revision, pull request or project row is missing | no |
 | `bad payload` | the job's payload is malformed | no |
 | `github token not configured` | `GITHUB_TOKEN` is empty in the worker | no |
-| `github: rate limited` / `github: unavailable` | try again later | yes, with backoff (3 attempts) |
-| an exception class name | unexpected error | yes, with backoff |
+| `internal error` | any unexpected error, a database error included | no |
+| `github: rate limited` / `github: unavailable` | GitHub asked us to wait, at the head check or the summary (before any inline write) | yes, with backoff (3 attempts) |
 
 An inline comment error does not fail the job: the row is stored `failed` with
 `github: rejected`, `github: rate limited`, `github: unavailable`,
 `github: write permission missing` or `github: not found`, and the summary stays posted.
+The inline step also stops starting new writes after 600 s of wall time (the job lease is
+900 s): the rest are stored `failed` with `github: unavailable` and the job finishes.
 
 **Known risk.** The job commits its rows once, after the GitHub writes. A crash between a
-GitHub write and that commit, or an ambiguous timeout (the request reached GitHub but no
-answer came back), can leave comments on GitHub that we did not record: re-approving can then
-post those inline comments a second time. The summary comment self-heals through its marker.
+GitHub write and that commit, a final failure after the writes (for example a database
+error at the commit, which ends the job as `internal error`), or an ambiguous timeout (the
+request reached GitHub but no answer came back) can leave GitHub ahead of our rows. Such a
+job is never retried automatically. Re-approving posts again only the inline comments that
+are recorded as failed or not recorded at all, so comments that reached GitHub without
+being recorded can appear twice. The summary comment self-heals through its marker.
 
 **Known limits**
 

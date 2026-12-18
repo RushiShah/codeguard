@@ -1583,7 +1583,7 @@ def test_post_refusal_fails_without_retry_with_fixed_message(sf, store, monkeypa
 
 
 def _final_post_errors():
-    from sqlalchemy.exc import NoResultFound
+    from sqlalchemy.exc import NoResultFound, OperationalError
 
     from app.review.github_api import GitHubPermissionDenied, GitHubRejected
 
@@ -1595,6 +1595,9 @@ def _final_post_errors():
         (GitHubNotFound("gone " + TOKEN), "github: not found"),
         (LookupError("no review " + TOKEN), "not found"),
         (NoResultFound("no row " + TOKEN), "not found"),
+        (RuntimeError("boom " + TOKEN), "internal error"),
+        (OperationalError("UPDATE x", {}, Exception("db gone " + TOKEN)), "internal error"),
+        (TypeError("x " + TOKEN), "internal error"),
     ]
 
 
@@ -1612,8 +1615,7 @@ def test_post_permanent_errors_fail_without_retry(sf, store, monkeypatch, exc, t
 @pytest.mark.parametrize(
     ("exc", "text"),
     [(GitHubRateLimited("x " + TOKEN), "github: rate limited"),
-     (GitHubUnavailable("x " + TOKEN), "github: unavailable"),
-     (RuntimeError("boom " + TOKEN), "RuntimeError")],
+     (GitHubUnavailable("x " + TOKEN), "github: unavailable")],
 )
 def test_post_transient_errors_retry_with_backoff(sf, store, monkeypatch, exc, text):
     rid = queue_post(sf)
@@ -1711,7 +1713,7 @@ def test_post_payload_with_100_ids_is_accepted(sf, store, monkeypatch):
 
 
 def test_post_classification_does_not_change_other_kinds():
-    from sqlalchemy.exc import NoResultFound
+    from sqlalchemy.exc import NoResultFound, OperationalError
 
     from app.review.github_api import GitHubRejected
     from app.worker import _classify
@@ -1721,6 +1723,22 @@ def test_post_classification_does_not_change_other_kinds():
     assert _classify(NoResultFound("x"))[0] == "NoResultFound"
     assert _classify(GitHubNotFound("x"))[2] is False
     assert _classify(GitHubRejected("x"))[:1] == ("ingest: failed",)
+    assert _classify(RuntimeError("x")) == ("RuntimeError", "ingest: failed", False)
+    db = OperationalError("UPDATE x", {}, Exception("gone"))
+    assert _classify(db) == ("OperationalError", "ingest: failed", False)
+    for kind in ("poll_project", "ingest_revision", "analyze_revision", "run_tools",
+                 "review_revision"):
+        assert _classify(RuntimeError("x"), kind) == ("RuntimeError", "ingest: failed", False)
+        assert _classify(db, kind)[2] is False
+        assert _classify(ValueError("x"), kind)[0] == "ValueError"
+    # post_review: the retry classes stay retryable; everything else is final.
+    assert _classify(GitHubRateLimited("x"), "post_review") == (
+        "github: rate limited", "github: rate limited", False)
+    assert _classify(GitHubUnavailable("x"), "post_review")[2] is False
+    assert _classify(GitHubAuthError("x"), "post_review")[0] == (
+        "github: authentication failed")
+    assert _classify(RuntimeError("x"), "post_review")[:1] == ("internal error",)
+    assert _classify(db, "post_review")[2] is True
 
 
 def test_worker_announces_enabled_github_posting(caplog):
@@ -1734,3 +1752,23 @@ def test_worker_announces_enabled_github_posting(caplog):
     with caplog.at_level(logging.INFO, logger="app.worker"):
         _announce(Settings(github_token=TOKEN, github_write_enabled=False))
     assert caplog.records == []
+
+
+def test_post_commit_failure_after_handler_is_final(sf, store, monkeypatch):
+    """A database error at the job's commit (after GitHub writes) must not retry: a retry
+    would post the inline comments again with no human action."""
+    from sqlalchemy.exc import OperationalError
+
+    from app import worker
+
+    rid = queue_post(sf)
+    use_post(monkeypatch)
+
+    def broken_complete(session, job):
+        raise OperationalError("UPDATE jobs", {}, Exception("db gone " + TOKEN))
+
+    monkeypatch.setattr(worker, "complete", broken_complete)
+    run(sf, store, ClosingApi())
+    job = post_job(sf)
+    assert (job.status, job.attempts, job.last_error) == ("failed", 1, "internal error")
+    assert revision_state(sf, rid) == ("ready", None, None)
