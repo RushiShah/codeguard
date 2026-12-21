@@ -20,10 +20,11 @@ dependencies = [
   "tree-sitter-php>=0.23",
   "tree-sitter-dart>=0.1",
   "anthropic>=2.14,<3",
+  "pyyaml>=6",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pyyaml>=6"]
+dev = ["pytest>=8.0"]
 
 [build-system]
 requires = ["setuptools>=68"]
