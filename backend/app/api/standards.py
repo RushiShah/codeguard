@@ -1,0 +1,350 @@
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, model_validator
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from starlette.responses import JSONResponse
+
+from app.api.projects import _get_project
+from app.auth import require_user
+from app.db import get_session
+from app.models import StandardRule
+from app.org import get_or_create_default_org
+from app.standards import service
+from app.standards.packs import get_pack, pack_summaries
+from app.standards.rules import RuleError
+
+
+def _safe_loc(error: dict) -> list:
+    loc = [p if isinstance(p, int) else str(p)[:64] for p in error.get("loc", ())]
+    if error.get("type") == "extra_forbidden" and loc:
+        loc[-1] = "<extra field>"  # the unknown key name is owner-supplied text
+    return loc
+
+
+class StandardsRoute(APIRoute):
+    """Route class for these endpoints only: owner-supplied rule text must never be echoed.
+
+    * ``RuleError`` (fixed message and code, never the input) becomes
+      ``422 {"detail": <message>, "code": <code>}``.
+    * FastAPI's default validation body includes the submitted ``input`` (and ``ctx``);
+      here each error is reduced to ``loc``/``msg``/``type`` with long ``loc`` parts cut.
+    """
+
+    def get_route_handler(self) -> Callable:
+        original = super().get_route_handler()
+
+        async def handler(request: Request) -> Response:
+            try:
+                return await original(request)
+            except RequestValidationError as exc:
+                errors = [
+                    {
+                        "loc": _safe_loc(e),
+                        "msg": str(e.get("msg", ""))[:200],
+                        "type": str(e.get("type", "")),
+                    }
+                    for e in exc.errors()
+                ]
+                return JSONResponse({"detail": errors}, status_code=422)
+            except RuleError as exc:
+                return JSONResponse({"detail": str(exc), "code": exc.code}, status_code=422)
+
+        return handler
+
+
+router = APIRouter(
+    tags=["standards"], dependencies=[Depends(require_user)], route_class=StandardsRoute
+)
+
+
+class RuleIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: uuid.UUID | None = None
+    key: str
+    title: str
+    kind: str
+    ecosystem: str
+    severity: str
+    guidance: str | None = None
+    semgrep_yaml: str | None = None
+    enabled: bool = True
+
+
+class RuleUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str
+    kind: str
+    ecosystem: str
+    severity: str
+    guidance: str | None = None
+    semgrep_yaml: str | None = None
+    enabled: bool = True
+
+
+class RulePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    severity: str | None = None
+
+    @model_validator(mode="after")
+    def _one(self) -> "RulePatch":
+        if self.enabled is None and self.severity is None:
+            raise ValueError("enabled or severity is required")
+        return self
+
+
+class OverrideIn(RulePatch):
+    key: str
+
+
+class ValidateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str
+    semgrep_yaml: str | None = None
+    guidance: str | None = None
+    key: str | None = None
+    title: str | None = None
+    ecosystem: str | None = None
+    severity: str | None = None
+
+
+class RuleOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    project_id: uuid.UUID | None
+    key: str
+    title: str
+    kind: str
+    ecosystem: str
+    severity: str
+    guidance: str | None
+    semgrep_yaml: str | None
+    enabled: bool
+    status: str
+    origin: str
+    pack: str | None
+    updated_at: datetime
+    scope: str | None = None
+
+
+class AdoptOut(BaseModel):
+    created: int
+    skipped: int
+
+
+class ValidateOut(BaseModel):
+    ok: bool
+    canonical_yaml: str | None
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+@contextmanager
+def _tx(session: Session) -> Iterator[None]:
+    try:
+        yield
+        session.commit()
+    except BaseException:
+        session.rollback()
+        raise
+
+
+def _get_rule(session: Session, rule_id: uuid.UUID) -> StandardRule:
+    org = get_or_create_default_org(session)
+    rule = session.scalars(
+        select(StandardRule).where(
+            StandardRule.id == rule_id, StandardRule.organization_id == org.id
+        )
+    ).first()
+    if rule is None:
+        raise HTTPException(status_code=404, detail="rule not found")
+    return rule
+
+
+@router.get("/standards/packs")
+def list_packs() -> list[dict]:
+    return pack_summaries()
+
+
+@router.post("/standards/packs/{pack_id}/adopt", response_model=AdoptOut)
+def adopt(pack_id: str, session: Session = Depends(get_session)) -> AdoptOut:
+    if get_pack(pack_id) is None:
+        raise HTTPException(status_code=404, detail="pack not found")
+    org = get_or_create_default_org(session)
+    with _tx(session):
+        result = service.adopt_pack(session, org.id, pack_id, now=_now())
+    return AdoptOut(created=result.created, skipped=result.skipped)
+
+
+@router.post("/standards/validate", response_model=ValidateOut)
+def validate(body: ValidateIn) -> ValidateOut:
+    _, canonical = service.validate_fields(
+        key=body.key or "validate-only",
+        title=body.title or "validate",
+        kind=body.kind,
+        ecosystem=body.ecosystem or "python",
+        severity=body.severity or "medium",
+        guidance=body.guidance,
+        semgrep_yaml=body.semgrep_yaml,
+    )
+    return ValidateOut(ok=True, canonical_yaml=canonical)
+
+
+@router.get("/standards", response_model=list[RuleOut])
+def list_rules(
+    project_id: uuid.UUID | None = None,
+    include: Literal["all", "effective"] = "all",
+    status: Literal["active", "suggested", "rejected"] | None = None,
+    kind: Literal["executable", "guidance"] | None = None,
+    session: Session = Depends(get_session),
+) -> list[RuleOut]:
+    org = get_or_create_default_org(session)
+    if include == "effective":
+        if project_id is None:
+            raise HTTPException(status_code=422, detail="project_id is required for effective")
+        project = _get_project(session, project_id)
+        if status not in (None, "active"):
+            return []
+        pairs = service.resolve_effective(
+            session, project, kinds=[kind] if kind is not None else None
+        )
+        out = []
+        for rule, scope in pairs:
+            item = RuleOut.model_validate(rule)
+            item.scope = scope
+            out.append(item)
+        return out
+    if project_id is not None:
+        project = _get_project(session, project_id)
+        scope_filter = StandardRule.project_id == project.id
+    else:
+        scope_filter = StandardRule.project_id.is_(None)
+    stmt = select(StandardRule).where(StandardRule.organization_id == org.id, scope_filter)
+    if status is not None:
+        stmt = stmt.where(StandardRule.status == status)
+    if kind is not None:
+        stmt = stmt.where(StandardRule.kind == kind)
+    rows = session.scalars(stmt.order_by(StandardRule.ecosystem, StandardRule.key))
+    return [RuleOut.model_validate(r) for r in rows]
+
+
+@router.post("/standards", status_code=201, response_model=RuleOut)
+def create_rule(body: RuleIn, session: Session = Depends(get_session)) -> StandardRule:
+    org = get_or_create_default_org(session)
+    if body.project_id is not None:
+        _get_project(session, body.project_id)
+    with _tx(session):
+        try:
+            row = service.create_rule(
+                session,
+                org.id,
+                body.project_id,
+                key=body.key,
+                title=body.title,
+                kind=body.kind,
+                ecosystem=body.ecosystem,
+                severity=body.severity,
+                guidance=body.guidance,
+                semgrep_yaml=body.semgrep_yaml,
+                enabled=body.enabled,
+                now=_now(),
+            )
+        except service.KeyExists:
+            raise HTTPException(status_code=409, detail="key exists") from None
+    return row
+
+
+@router.put("/standards/{rule_id}", response_model=RuleOut)
+def update_rule(
+    rule_id: uuid.UUID, body: RuleUpdate, session: Session = Depends(get_session)
+) -> StandardRule:
+    row = _get_rule(session, rule_id)
+    with _tx(session):
+        service.update_rule(
+            session,
+            row,
+            title=body.title,
+            kind=body.kind,
+            ecosystem=body.ecosystem,
+            severity=body.severity,
+            guidance=body.guidance,
+            semgrep_yaml=body.semgrep_yaml,
+            enabled=body.enabled,
+            now=_now(),
+        )
+    return row
+
+
+@router.patch("/standards/{rule_id}", response_model=RuleOut)
+def patch_rule(
+    rule_id: uuid.UUID, body: RulePatch, session: Session = Depends(get_session)
+) -> StandardRule:
+    row = _get_rule(session, rule_id)
+    with _tx(session):
+        service.patch_rule(session, row, enabled=body.enabled, severity=body.severity, now=_now())
+    return row
+
+
+@router.delete("/standards/{rule_id}", status_code=204)
+def delete_rule(rule_id: uuid.UUID, session: Session = Depends(get_session)) -> Response:
+    row = _get_rule(session, rule_id)
+    with _tx(session):
+        session.delete(row)
+    return Response(status_code=204)
+
+
+def _decide(rule_id: uuid.UUID, session: Session, accept: bool) -> StandardRule:
+    row = _get_rule(session, rule_id)
+    with _tx(session):
+        try:
+            service.set_suggestion_status(session, row, accept=accept, now=_now())
+        except service.NotASuggestion:
+            raise HTTPException(status_code=409, detail="not a suggestion") from None
+    return row
+
+
+@router.post("/standards/{rule_id}/accept", response_model=RuleOut)
+def accept_rule(rule_id: uuid.UUID, session: Session = Depends(get_session)) -> StandardRule:
+    return _decide(rule_id, session, True)
+
+
+@router.post("/standards/{rule_id}/reject", response_model=RuleOut)
+def reject_rule(rule_id: uuid.UUID, session: Session = Depends(get_session)) -> StandardRule:
+    return _decide(rule_id, session, False)
+
+
+@router.post("/projects/{project_id}/standards/override", response_model=RuleOut)
+def override_rule(
+    project_id: uuid.UUID, body: OverrideIn, session: Session = Depends(get_session)
+) -> StandardRule:
+    project = _get_project(session, project_id)
+    with _tx(session):
+        try:
+            row = service.override_rule(
+                session,
+                project,
+                key=body.key,
+                enabled=body.enabled,
+                severity=body.severity,
+                now=_now(),
+            )
+        except service.KeyExists:
+            raise HTTPException(status_code=409, detail="key exists") from None
+    if row is None:
+        raise HTTPException(status_code=404, detail="rule not found")
+    return row
