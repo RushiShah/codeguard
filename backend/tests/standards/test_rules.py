@@ -39,6 +39,7 @@ CODES = (
     "bad_pattern",
     "bad_regex",
     "bad_language",
+    "title_placeholder",
 )
 
 
@@ -202,6 +203,32 @@ def test_valid_titles(title, expected):
 )
 def test_invalid_titles(title):
     assert _code(validate_rule_fields, **_fields(title=title)) == "bad_title"
+
+
+@pytest.mark.parametrize(
+    "title", ["Avoid $X here", "$FUNC is bad", "No $_ok", "Use $...ARGS", "Group $1", "x $lower"]
+)
+def test_executable_title_rejects_semgrep_placeholders(title):
+    # Semgrep substitutes $X-style metavariables in ``message`` with scanned code.
+    assert _code(validate_rule_fields, **_fields(title=title)) == "title_placeholder"
+
+
+@pytest.mark.parametrize("title", ["Costs $ 5", "Ends with $", "Price is $$"])
+def test_executable_title_allows_lone_dollar(title):
+    assert _rule(title=title).title == title
+
+
+def test_guidance_title_may_hold_placeholder_text():
+    assert _guidance(title="Avoid $X here").title == "Avoid $X here"
+
+
+def test_build_and_rendered_refuse_placeholder_title():
+    r = dataclasses.replace(_rule(), title="Avoid $X")
+    assert _code(build_semgrep_yaml, r) == "title_placeholder"
+    data = yaml.safe_load(build_semgrep_yaml(_rule()))
+    data["rules"][0]["message"] = "Avoid $X"
+    text = yaml.safe_dump(data, sort_keys=True, default_flow_style=False)
+    assert _code(validate_rendered, text) == "title_placeholder"
 
 
 # ---------------------------------------------------------------- enums
@@ -854,19 +881,19 @@ def test_hostile_text_never_echoed(idx):
 def test_golden_output_high():
     r = _rule(severity="high", guidance="Use logging instead.")
     assert build_semgrep_yaml(r) == (
-        "rules:\n"
-        "- id: standards.no-print\n"
-        "  languages:\n"
-        "  - python\n"
-        "  message: Avoid print in production code\n"
-        "  metadata:\n"
-        "    category: standard\n"
-        "    confidence: medium\n"
-        "    fix: ''\n"
-        "    severity: high\n"
-        "    why: Use logging instead.\n"
-        "  pattern: print(...)\n"
-        "  severity: ERROR\n"
+        '"rules":\n'
+        '- "id": "standards.no-print"\n'
+        '  "languages":\n'
+        '  - "python"\n'
+        '  "message": "Avoid print in production code"\n'
+        '  "metadata":\n'
+        '    "category": "standard"\n'
+        '    "confidence": "medium"\n'
+        '    "fix": ""\n'
+        '    "severity": "high"\n'
+        '    "why": "Use logging instead."\n'
+        '  "pattern": "print(...)"\n'
+        '  "severity": "ERROR"\n'
     )
 
 
@@ -877,20 +904,34 @@ def test_golden_output_high():
 def test_golden_output_per_severity(severity, semgrep):
     r = _rule(severity=severity, key="py.no-print", title="No print")
     assert build_semgrep_yaml(r) == (
-        "rules:\n"
-        "- id: standards.py.no-print\n"
-        "  languages:\n"
-        "  - python\n"
-        "  message: No print\n"
-        "  metadata:\n"
-        "    category: standard\n"
-        "    confidence: medium\n"
-        "    fix: ''\n"
-        f"    severity: {severity}\n"
-        "    why: No print\n"
-        "  pattern: print(...)\n"
-        f"  severity: {semgrep}\n"
+        '"rules":\n'
+        '- "id": "standards.py.no-print"\n'
+        '  "languages":\n'
+        '  - "python"\n'
+        '  "message": "No print"\n'
+        '  "metadata":\n'
+        '    "category": "standard"\n'
+        '    "confidence": "medium"\n'
+        '    "fix": ""\n'
+        f'    "severity": "{severity}"\n'
+        '    "why": "No print"\n'
+        '  "pattern": "print(...)"\n'
+        f'  "severity": "{semgrep}"\n'
     )
+
+
+@pytest.mark.parametrize("scalar", ["0o17", "1e3", "0x10", "1_000", "yes", "on", "off", "no", "Y", "~", "null", "2001-12-14", "1:20", ".inf"])
+def test_every_scalar_is_double_quoted(scalar):
+    # YAML 1.1 (PyYAML) and YAML 1.2 (Semgrep) resolve plain scalars differently (0o17,
+    # 1e3, yes/on, sexagesimal 1:20...): quoting every scalar makes both read a string.
+    r = _rule(title="T " + scalar, semgrep_yaml="languages: [python]\npattern: '" + scalar + "'\n")
+    out = build_semgrep_yaml(r)
+    assert f'"pattern": "{scalar}"' in out
+    for line in out.splitlines():
+        body = line.lstrip(" -")
+        assert body.startswith(chr(34)), line
+    assert yaml.safe_load(out)["rules"][0]["pattern"] == scalar
+    validate_rendered(out)
 
 
 def test_severity_mapping_constant():
@@ -1077,7 +1118,9 @@ def test_validate_rendered_bad_yaml(text):
 
 
 def test_validate_rendered_duplicate_key():
-    out = _rendered().replace("  severity: ERROR\n", "  severity: ERROR\n  severity: ERROR\n")
+    line = '  "severity": "ERROR"\n'
+    assert line in _rendered()
+    out = _rendered().replace(line, line + line)
     assert _code(validate_rendered, out) == "bad_yaml"
 
 

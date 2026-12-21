@@ -76,6 +76,7 @@ MESSAGES = {
     "bad_pattern": "Semgrep rule patterns are missing, malformed, too long, too many or nested too deeply.",
     "bad_regex": "Semgrep rule regex is invalid, too long or likely to be catastrophically slow.",
     "bad_language": "Semgrep rule languages must be a non-empty list of python, javascript, typescript, php, dart.",
+    "title_placeholder": "Executable rule titles may not contain Semgrep placeholders such as $NAME.",
 }
 
 
@@ -140,6 +141,19 @@ def _check_title(title: object) -> str:
     title = title.strip()
     if not title or len(title) > TITLE_MAX:
         raise RuleError("bad_title")
+    return title
+
+
+# Semgrep substitutes metavariables ($X, $...ARGS, regex groups $1) in a rule's ``message``
+# with text from the scanned code. An executable rule's title becomes that message, so a
+# placeholder there would let repository content into the finding title.
+_PLACEHOLDER_RE = re.compile("[$]([.][.][.])?[A-Za-z0-9_]")
+
+
+def _check_message_title(title: object) -> str:
+    title = _check_title(title)
+    if _PLACEHOLDER_RE.search(title) is not None:
+        raise RuleError("title_placeholder")
     return title
 
 
@@ -468,6 +482,7 @@ def validate_rule_fields(
         if not _absent(semgrep_yaml):
             raise RuleError("bad_yaml")
         return ValidatedRule(key, title, kind, ecosystem, severity, text, None)
+    title = _check_message_title(title)
     why = None if _absent(guidance) else _check_guidance(guidance, WHY_MAX)
     if not isinstance(semgrep_yaml, str):
         raise RuleError("bad_yaml")
@@ -498,7 +513,7 @@ def build_semgrep_yaml(rule: ValidatedRule) -> str:
         "rules": [
             {
                 "id": ID_PREFIX + _check_key(rule.key),
-                "message": _check_title(rule.title),
+                "message": _check_message_title(rule.title),
                 "severity": SEMGREP_SEVERITY[rule.severity],
                 "metadata": {
                     "severity": rule.severity,
@@ -511,7 +526,17 @@ def build_semgrep_yaml(rule: ValidatedRule) -> str:
             }
         ]
     }
-    text = yaml.safe_dump(doc, sort_keys=True, default_flow_style=False, allow_unicode=False)
+    # Every scalar double-quoted: YAML 1.1 (PyYAML) and 1.2 (Semgrep) resolve plain scalars
+    # differently (0o17, 1e3, yes/on, 1:20), so nothing is left to implicit resolution. A
+    # very wide line keeps long strings on one line (no folded continuation lines).
+    text = yaml.safe_dump(
+        doc,
+        sort_keys=True,
+        default_flow_style=False,
+        default_style='"',
+        allow_unicode=False,
+        width=1_000_000,
+    )
     validate_rendered(text)
     return text
 
@@ -536,7 +561,7 @@ def validate_rendered(yaml_text: str) -> None:
     if not isinstance(rule_id, str) or not rule_id.startswith(ID_PREFIX):
         raise RuleError("bad_key")
     _check_key(rule_id[len(ID_PREFIX) :])
-    if _check_title(rule["message"]) != rule["message"]:
+    if _check_message_title(rule["message"]) != rule["message"]:
         raise RuleError("bad_title")
     if rule["severity"] not in _SEMGREP_LEVELS:
         raise RuleError("bad_severity")

@@ -8,3 +8,4 @@ snapshots/
 *.egg-info/
 backend/worker.log
 backend/worker.out.log
+standards-tmp/

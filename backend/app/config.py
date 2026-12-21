@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     extra_semgrep_rules_dir: str | None = None
     # Relative to backend/.
     rules_dir: str = "rules"
+    # Owner coding standards (Plan 3B): executable rules run in the Semgrep sandbox. The
+    # per-run rule files are written under standards_tmp_dir (relative to backend/; never
+    # inside the snapshot store) and removed after the run.
+    standards_enabled: bool = True
+    standards_tmp_dir: str = "standards-tmp"
     # AI review (Plan 2D). Env ANTHROPIC_API_KEY.
     ai_provider: str = "anthropic"
     ai_model: str = "claude-opus-5-5"

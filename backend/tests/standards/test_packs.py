@@ -140,7 +140,7 @@ def test_executable_rule_renders_canonical_yaml(item):
     v = validated(pack, rule)
     text = build_semgrep_yaml(v)
     validate_rendered(text)
-    assert "id: standards." + rule.key in text
+    assert '"id": "standards.' + rule.key + '"' in text
     assert len(rule.guidance or "") <= WHY_MAX and rule.guidance
 
 

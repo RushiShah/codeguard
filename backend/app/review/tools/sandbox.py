@@ -2,7 +2,8 @@
 
 Containers get no network, a read-only root, no capabilities, no privilege escalation,
 pid/memory/cpu limits, an unprivileged user, a small noexec tmpfs, and read-only bind
-mounts of the snapshot (``/src``) and rules (``/rules``). Images are never pulled.
+mounts of the snapshot (``/src``), rules (``/rules``) and, when a run has owner
+standards, the per-run standards directory (``/standards``). Images are never pulled.
 Masked snapshot files are hidden behind a read-only bind mount of an empty file.
 Validated environment variables (``ContainerSpec.env``) are passed with ``-e``.
 
@@ -80,6 +81,20 @@ def resolve_rules_dir(settings: Settings) -> Path:
     return rules
 
 
+def resolve_standards_tmp_dir(settings: Settings) -> Path:
+    """``settings.standards_tmp_dir`` (relative to ``backend/``); ValueError when the path
+    holds a character that a ``--mount`` value cannot carry safely."""
+    raw = settings.standards_tmp_dir
+    if not isinstance(raw, str) or not raw.strip() or any(c in raw for c in _BAD_MOUNT_CHARS):
+        raise ValueError("unsupported standards_tmp_dir")
+    root = Path(raw)
+    if not root.is_absolute():
+        root = _BACKEND_DIR / root
+    if any(c in str(root.resolve()) for c in _BAD_MOUNT_CHARS):
+        raise ValueError("unsupported standards_tmp_dir")
+    return root
+
+
 def _empty_file(settings: Settings) -> Path:
     """The zero-byte file mounted over masked paths: ``<rules_dir>/empty``."""
     return resolve_rules_dir(settings) / "empty"
@@ -89,6 +104,8 @@ def _argv(spec: ContainerSpec, settings: Settings, name: str) -> list[str]:
     mounts = ["--mount", _mount(spec.src_dir, "/src")]
     if spec.rules_dir is not None:
         mounts += ["--mount", _mount(spec.rules_dir, "/rules")]
+    if spec.standards_dir is not None:
+        mounts += ["--mount", _mount(spec.standards_dir, "/standards")]
     if spec.mask_files:
         targets = [_mask_target(m) for m in spec.mask_files]
         empty = _empty_file(settings)

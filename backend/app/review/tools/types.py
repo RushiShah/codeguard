@@ -38,7 +38,9 @@ class ContainerSpec:
     ``/rules``. ``args`` is everything after the image name. Each ``mask_files`` entry
     (a path relative to ``/src``) is hidden by a read-only bind mount of an empty file
     over ``/src/<path>``; the path must exist in ``src_dir``. ``env`` entries are passed
-    as ``-e KEY=VALUE`` (e.g. a writable ``HOME`` on the tmpfs).
+    as ``-e KEY=VALUE`` (e.g. a writable ``HOME`` on the tmpfs). ``standards_dir`` (when
+    set) holds this run's canonical owner standard rules, mounted read-only at
+    ``/standards``.
     """
 
     image: str
@@ -47,6 +49,7 @@ class ContainerSpec:
     rules_dir: Path | None
     mask_files: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
+    standards_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -84,12 +87,17 @@ class ToolAdapter(Protocol):
     hidden behind an empty file. A bind mount over a nonexistent target fails, so the
     caller passes as ``ContainerSpec.mask_files`` only the paths that exist in the
     snapshot. Adapters that need no masking leave it empty.
+
+    ``standards_args`` (optional) are inserted immediately before the final ``/src``
+    argument when the run has owner standard rules (``ContainerSpec.standards_dir``);
+    adapters that do not run owner standards leave it empty.
     """
 
     name: str
     uses_rules: bool
     ok_exit_codes: frozenset[int]
     mask_paths: tuple[str, ...] = ()
+    standards_args: tuple[str, ...] = ()
 
     def image(self, settings: "Settings") -> str: ...
 

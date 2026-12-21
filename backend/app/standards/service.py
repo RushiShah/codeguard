@@ -7,10 +7,16 @@ one of them (matched by constraint name, never by message text) becomes ``KeyExi
 
 from __future__ import annotations
 
+import logging
+import os
+import shutil
+import tempfile
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
@@ -22,9 +28,15 @@ from app.standards.rules import (
     RuleError,
     ValidatedRule,
     build_semgrep_yaml,
+    validate_rendered,
     validate_rule_fields,
     validate_severity,
 )
+
+if TYPE_CHECKING:
+    from app.config import Settings
+
+log = logging.getLogger(__name__)
 
 KEY_INDEXES = frozenset({"uq_standard_rules_org_key", "uq_standard_rules_project_key"})
 
@@ -414,6 +426,91 @@ def override_rule(
     return row
 
 
+# ---------------------------------------------------------------- tool pipeline
+
+# Windows device names: "nul.yml" would open the NUL device, not a file.
+_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
+def _rule_file_name(key: str) -> str:
+    """``<key>.yml``; ``rule-<key>.yml`` when the key's stem is a Windows device name.
+
+    The file name never reaches a finding: semgrep's ``check_id`` is the rule's own id
+    behind the directory prefix."""
+    stem = key.split(".", 1)[0]
+    return f"rule-{key}.yml" if stem in _DEVICE_NAMES else f"{key}.yml"
+
+
+def _render_stored(row: StandardRule) -> str | None:
+    """Canonical YAML rebuilt from the stored rule body, or None when it no longer
+    validates. The owner's raw YAML is never written through."""
+    try:
+        rule = validate_rule_fields(
+            key=row.key,
+            title=row.title,
+            kind=row.kind,
+            ecosystem=row.ecosystem,
+            severity=row.severity,
+            guidance=row.guidance,
+            semgrep_yaml=row.semgrep_yaml,
+        )
+        text = build_semgrep_yaml(rule)
+        validate_rendered(text)
+    except ValueError:  # RuleError included; no message is kept (it is fixed anyway)
+        return None
+    return text
+
+
+def write_standards_dir(
+    session: Session, project: Project, parent: Path, *, settings: Settings | None = None
+) -> Path | None:
+    """Write this project's active executable effective rules for one tool run.
+
+    Creates a fresh directory under ``parent`` (created if missing) holding one canonical
+    file per rule, named ``<key>.yml``. A rule that no longer validates is skipped and
+    counted. Returns None, creating nothing, when standards are disabled or no rule is
+    written. The caller removes the directory (``shutil.rmtree``) in a ``finally``.
+
+    Permissions: the directory is 0755 and files 0644 so the container user (uid 65534)
+    can read them on a Linux host. On Windows ``chmod`` only toggles read-only; Docker
+    Desktop bind mounts are readable by every container user (verified live).
+    """
+    if settings is not None and not settings.standards_enabled:
+        return None
+    rows = effective_rules(session, project, kinds=("executable",))
+    if not rows:
+        return None
+    rendered: list[tuple[str, str]] = []
+    skipped = 0
+    for row in rows:
+        text = _render_stored(row)
+        if text is None:
+            skipped += 1
+        else:
+            rendered.append((_rule_file_name(row.key), text))
+    if not rendered:
+        log.info("standards: rule files written=0 skipped=%d", skipped)
+        return None
+    parent.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix="run-", dir=parent)).resolve()
+    try:
+        for name, text in rendered:
+            path = directory / name
+            with open(path, "x", encoding="ascii", newline="\n") as fh:
+                fh.write(text)
+            os.chmod(path, 0o644)
+        os.chmod(directory, 0o755)
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    log.info("standards: rule files written=%d skipped=%d", len(rendered), skipped)
+    return directory
+
+
 __all__ = [
     "AdoptConflict",
     "AdoptResult",
@@ -431,4 +528,5 @@ __all__ = [
     "set_suggestion_status",
     "update_rule",
     "validate_fields",
+    "write_standards_dir",
 ]

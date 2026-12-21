@@ -409,6 +409,19 @@ semgrep loads all of them. `tests/review/tools/test_rules.py` checks that the re
 ids are each present exactly once, that the pack stays small, and that no other rule files
 exist. Update its expectations when you add a rule.
 
+**Owner standards in semgrep (Plan 3B).** A project's active, enabled executable standard
+rules (organisation rules plus project overrides) run in the same semgrep container. For each
+run the canonical rule files are rebuilt from the stored rule bodies, written to a fresh
+directory under `STANDARDS_TMP_DIR` (default `standards-tmp`, relative to `backend/`; it must
+not be inside the snapshot store), mounted read-only at `/standards` and deleted afterwards.
+Findings get rule ids `standards.<key>`, the rule's title and severity. A stored rule that no
+longer validates is skipped (logged with counts). A rule semgrep cannot load (for example a
+pattern that is not valid code in its language) does not stop the scan: `tool_runs.error`
+says `N standards rule(s) failed to load`. If the directory cannot be written, semgrep runs
+without the standards and `tool_runs.error` says `standards rules not applied`. Set
+`STANDARDS_ENABLED=false` to turn the whole feature off. Live check:
+`CG_LIVE_TOOLS=1 .venv/Scripts/python -W error -m pytest -q tests/standards/test_live_standards.py`.
+
 **Known limits**
 
 - No ESLint, PHPStan or `dart analyze` yet: they need the project's dependencies installed
