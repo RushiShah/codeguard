@@ -80,7 +80,7 @@ AI_REPLY = LLMResponse(
             "confidence": "medium", "title": "Division by zero",
             "description": "count is zero for an empty list",
             "why": "total([]) raises ZeroDivisionError", "suggested_fix": "return 0 early",
-            "evidence": "return sum(items) / count",
+            "evidence": "return sum(items) / count", "standard": "",
         }],
     },
     "claude-e2e-model", 1500, 250,

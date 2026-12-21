@@ -62,6 +62,7 @@ def finding(**kw):
         "why": "Arbitrary code execution.",
         "suggested_fix": "Use json.loads.",
         "evidence": "return eval(data)",
+        "standard": "",
     }
     f.update(kw)
     return f
@@ -125,7 +126,8 @@ def test_schema_fields_and_enums():
     assert tri["verdict"]["enum"] == ["confirmed", "likely_false_positive", "unsure"]
     f = props["findings"]["items"]["properties"]
     assert set(f) == {"path", "start_line", "end_line", "severity", "confidence", "title",
-                      "description", "why", "suggested_fix", "evidence"}
+                      "description", "why", "suggested_fix", "evidence", "standard"}
+    assert f["standard"] == {"type": "string"}
     assert f["severity"]["enum"] == ["high", "medium", "low", "info"]
     assert f["confidence"]["enum"] == ["high", "medium", "low"]
     assert f["start_line"]["type"] == "integer"
@@ -250,7 +252,7 @@ def test_valid_finding_kept():
         path="app/io.py", start_line=5, end_line=5, severity="high", confidence="medium",
         title="eval of file contents", description="Untrusted data is evaluated.",
         why="Arbitrary code execution.", suggested_fix="Use json.loads.",
-        evidence="return eval(data)",
+        evidence="return eval(data)", standard="",
     )]
 
 

@@ -162,7 +162,7 @@ def ai(path="app.py", start=10, end=10, evidence="return sum(items) / count",
     return {
         "path": path, "start_line": start, "end_line": end, "severity": severity,
         "confidence": confidence, "title": title, "description": description, "why": why,
-        "suggested_fix": fix, "evidence": evidence,
+        "suggested_fix": fix, "evidence": evidence, "standard": "",
     }
 
 

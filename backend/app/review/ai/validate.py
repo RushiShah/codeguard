@@ -6,14 +6,19 @@ A finding survives only when its path is a file whose patch the model saw, its l
 valid and overlap the file's changed ranges, its ``evidence`` quote appears in the head
 snapshot near those lines, and no tool finding already covers the same lines. A finding
 that repeats an earlier (higher-ranked) one is dropped before the ``ai_max_ai_findings`` cap.
+
+A finding naming an owner standard (non-empty ``standard``) survives only when that key is
+one of the guidance rules sent with the prompt; its severity is then clamped to at most
+the rule's severity (never raised).
 """
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from app.config import Settings
 from app.review.ai.context import ReviewContext
+from app.review.ai.prompt import GuidanceRule
 from app.review.index.types import clean_text
 
 SUMMARY_MAX = 1500
@@ -22,6 +27,7 @@ NOTE_MAX = 400
 TITLE_MAX = 512
 TEXT_MAX = 4000  # description, why, suggested_fix
 EVIDENCE_MAX = 2000
+STANDARD_MAX = 128
 PATH_MAX = 4096
 EVIDENCE_MIN = 8  # normalised characters
 MAX_SPAN = 50  # end_line is clamped to start_line + MAX_SPAN
@@ -32,6 +38,8 @@ VERDICTS = ("confirmed", "likely_false_positive", "unsure")
 SEVERITIES = ("high", "medium", "low", "info")
 CONFIDENCES = ("high", "medium", "low")
 _SEVERITY_RANK = {s: i for i, s in enumerate(SEVERITIES)}
+# Standard rules may also be "critical"; lower rank = more severe.
+_RULE_RANK = {"critical": -1, **_SEVERITY_RANK}
 
 STAT_KEYS = (
     "dropped_path_not_in_pr",
@@ -43,6 +51,7 @@ STAT_KEYS = (
     "dropped_duplicate_ai",
     "dropped_over_cap",
     "dropped_bad_entry",
+    "dropped_unknown_standard",
     "triage_ignored",
 )
 
@@ -71,6 +80,7 @@ class AiFinding:
     why: str
     suggested_fix: str | None
     evidence: str
+    standard: str = ""  # the owner standard's key, empty when none
 
 
 @dataclass(frozen=True)
@@ -159,6 +169,8 @@ def _parse_finding(raw: object) -> dict | None:
     fix = raw.get("suggested_fix", ...)
     if fix is not None and not isinstance(fix, str):
         return None
+    if not isinstance(raw.get("standard"), str):
+        return None
     return {
         "path": clean_text(raw["path"], PATH_MAX),
         "start_line": raw["start_line"],
@@ -170,6 +182,7 @@ def _parse_finding(raw: object) -> dict | None:
         "why": clean_text(raw["why"], TEXT_MAX),
         "suggested_fix": None if fix is None else clean_text(fix, TEXT_MAX),
         "evidence": clean_text(raw["evidence"], EVIDENCE_MAX),
+        "standard": clean_text(raw["standard"], STANDARD_MAX).strip(),
     }
 
 
@@ -180,8 +193,11 @@ def validate_ai_output(
     changed_ranges: dict[str, list[list[int]]],
     tool_findings: list[ToolFindingKey],
     settings: Settings,
+    standards: Mapping[str, GuidanceRule] | None = None,
 ) -> AiReview:
-    """Check the model's JSON reply against the review context and the head snapshot."""
+    """Check the model's JSON reply against the review context and the head snapshot.
+
+    ``standards``: the guidance rules sent with the prompt, by key (None: none sent)."""
     if not isinstance(data, dict):
         raise ValueError("bad shape")
     summary = data.get("summary")
@@ -219,6 +235,14 @@ def validate_ai_output(
         if f is None:
             stats["dropped_bad_entry"] += 1
             continue
+        if f["standard"]:
+            rule = (standards or {}).get(f["standard"])
+            if rule is None:
+                stats["dropped_unknown_standard"] += 1
+                continue
+            cap_rank = _RULE_RANK.get(rule.severity, _SEVERITY_RANK["info"])
+            if _SEVERITY_RANK[f["severity"]] < cap_rank:
+                f["severity"] = SEVERITIES[cap_rank]
         path = f["path"]
         if path not in ctx.files:
             stats["dropped_path_not_in_pr"] += 1
