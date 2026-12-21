@@ -77,25 +77,115 @@ _PYTHON = Pack(
             "Exception.",
             """\
 languages: [python]
-pattern: |
-  try:
-      ...
-  except:
-      ...
+pattern-either:
+  - pattern: |
+      try:
+          ...
+      except:
+          ...
+  - pattern: |
+      try:
+          ...
+      except:
+          ...
+      else:
+          ...
+  - pattern: |
+      try:
+          ...
+      except:
+          ...
+      finally:
+          ...
+  - pattern: |
+      try:
+          ...
+      except:
+          ...
+      else:
+          ...
+      finally:
+          ...
 """,
             """\
-def load(path):
+def plain(path):
     try:
         return open(path).read()
     except:
         return None
-""",
-            """\
-def load(path):
+
+
+def after_typed(path):
     try:
         return open(path).read()
     except OSError:
         return None
+    except:
+        return ""
+
+
+def with_else(path):
+    try:
+        data = open(path).read()
+    except:
+        data = None
+    else:
+        data = data.strip()
+    return data
+
+
+def with_finally(handle):
+    try:
+        return handle.read()
+    except:
+        return None
+    finally:
+        handle.close()
+
+
+def with_else_finally(handle):
+    try:
+        data = handle.read()
+    except:
+        data = None
+    else:
+        data = data.strip()
+    finally:
+        handle.close()
+    return data
+""",
+            """\
+def typed(path):
+    try:
+        return open(path).read()
+    except OSError:
+        return None
+
+
+def with_finally(handle):
+    try:
+        return handle.read()
+    except Exception:
+        return None
+    finally:
+        handle.close()
+
+
+def with_else(path):
+    try:
+        data = open(path).read()
+    except (ValueError, KeyError):
+        data = None
+    else:
+        data = data.strip()
+    return data
+
+
+def no_handler(handle):
+    try:
+        return handle.read()
+    finally:
+        handle.close()
 """,
         ),
         _exec(
@@ -288,7 +378,8 @@ function count(items) {
             "medium",
             "== and != convert types before comparing, so values like 0, '' and '0' "
             "compare equal in surprising ways. Use === and !==; comparing with null "
-            "(== null) is allowed because it also covers undefined.",
+            "(x == null or null == x) is allowed because it also covers undefined. "
+            "x == undefined is flagged: write x == null instead.",
             """\
 languages: [javascript, typescript]
 patterns:
@@ -297,10 +388,20 @@ patterns:
       - pattern: $A != $B
   - pattern-not: $A == null
   - pattern-not: $A != null
+  - pattern-not: null == $B
+  - pattern-not: null != $B
 """,
             """\
 function isZero(value) {
   return value == 0;
+}
+
+function isFilled(value) {
+  return value != '';
+}
+
+function isUndefined(value) {
+  return value == undefined;
 }
 """,
             """\
@@ -308,17 +409,35 @@ function isZero(value) {
   return value === 0;
 }
 
+function isFilled(value) {
+  return value !== '';
+}
+
 function isMissing(value) {
   return value == null;
+}
+
+function isPresent(value) {
+  return value != null;
+}
+
+function isMissingReversed(value) {
+  return null == value;
+}
+
+function isPresentReversed(value) {
+  return null != value;
 }
 """,
         ),
         _exec(
             "no-empty-catch",
             "Do not leave a catch block empty",
-            "medium",
+            "low",
             "An empty catch block hides failures, so the program carries on in a broken "
-            "state with no trace of the error. Handle the error, log it, or rethrow it.",
+            "state with no trace of the error. Handle the error, log it, or rethrow it."
+            " A handler that holds only a comment is still flagged; to ignore an "
+            "error on purpose, log it or handle it explicitly.",
             """\
 languages: [javascript, typescript]
 pattern-either:
@@ -326,24 +445,84 @@ pattern-either:
       try { ... } catch ($ERR) { }
   - pattern: |
       try { ... } catch { }
+  - pattern: |
+      try { ... } catch ($ERR) { } finally { ... }
+  - pattern: |
+      try { ... } catch { } finally { ... }
 """,
             """\
-function parse(text) {
+function withBinding(text) {
   try {
     return JSON.parse(text);
   } catch (err) {
   }
   return null;
 }
+
+function withoutBinding(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+  }
+  return null;
+}
+
+function withFinally(text) {
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+  } finally {
+    done();
+  }
+  return null;
+}
+
+function withoutBindingFinally(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+  } finally {
+    done();
+  }
+  return null;
+}
+
+function commentOnly(text) {
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    // ignore
+  }
+  return null;
+}
 """,
             """\
-function parse(text) {
+function handled(text) {
   try {
     return JSON.parse(text);
   } catch (err) {
     logger.warn("invalid JSON", err);
   }
   return null;
+}
+
+function handledFinally(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    logger.warn("invalid JSON");
+  } finally {
+    done();
+  }
+  return null;
+}
+
+function noCatch(text) {
+  try {
+    return JSON.parse(text);
+  } finally {
+    done();
+  }
 }
 """,
         ),
@@ -560,9 +739,11 @@ int total(List<int> values) {
         _exec(
             "dart-no-empty-catch",
             "Do not leave a catch block empty",
-            "medium",
+            "low",
             "An empty catch block hides failures, so the app carries on in a broken "
-            "state with no trace of the error. Handle the error, log it, or rethrow it.",
+            "state with no trace of the error. Handle the error, log it, or rethrow it."
+            " A handler that holds only a comment is still flagged; to ignore an "
+            "error on purpose, log it or handle it explicitly.",
             """\
 languages: [dart]
 pattern-either:
@@ -574,26 +755,144 @@ pattern-either:
   - pattern: |
       try {
         ...
+      } catch ($ERR, $STACK) {
+      }
+  - pattern: |
+      try {
+        ...
       } on $TYPE catch ($ERR) {
+      }
+  - pattern: |
+      try {
+        ...
+      } on $TYPE catch ($ERR, $STACK) {
+      }
+  - pattern: |
+      try {
+        ...
+      } on $TYPE {
+      }
+  - pattern: |
+      try {
+        ...
+      } catch ($ERR) {
+      } finally {
+        ...
+      }
+  - pattern: |
+      try {
+        ...
+      } catch ($ERR, $STACK) {
+      } finally {
+        ...
+      }
+  - pattern: |
+      try {
+        ...
+      } on $TYPE catch ($ERR) {
+      } finally {
+        ...
+      }
+  - pattern: |
+      try {
+        ...
+      } on $TYPE catch ($ERR, $STACK) {
+      } finally {
+        ...
+      }
+  - pattern: |
+      try {
+        ...
+      } on $TYPE {
+      } finally {
+        ...
       }
 """,
             """\
-int parse(String text) {
+int plain(String text) {
   try {
     return int.parse(text);
   } catch (e) {
   }
   return 0;
 }
-""",
-            """\
-int parse(String text) {
+
+int withStack(String text) {
+  try {
+    return int.parse(text);
+  } catch (e, st) {
+  }
+  return 0;
+}
+
+int typed(String text) {
+  try {
+    return int.parse(text);
+  } on FormatException catch (e) {
+  }
+  return 0;
+}
+
+int typedWithStack(String text) {
+  try {
+    return int.parse(text);
+  } on FormatException catch (e, st) {
+  }
+  return 0;
+}
+
+int typedNoBinding(String text) {
+  try {
+    return int.parse(text);
+  } on FormatException {
+  }
+  return 0;
+}
+
+int withFinally(String text) {
   try {
     return int.parse(text);
   } catch (e) {
-    log.warning('invalid number', e);
+  } finally {
+    done();
   }
   return 0;
+}
+
+int commentOnly(String text) {
+  try {
+    return int.parse(text);
+  } catch (e) {
+    // ignore
+  }
+  return 0;
+}
+""",
+            """\
+int handled(String text) {
+  try {
+    return int.parse(text);
+  } catch (e, st) {
+    log.warning('invalid number', e, st);
+  }
+  return 0;
+}
+
+int typedHandled(String text) {
+  try {
+    return int.parse(text);
+  } on FormatException {
+    log.warning('invalid number');
+  }
+  return 0;
+}
+
+int noCatch(String text) {
+  try {
+    return int.parse(text);
+  } finally {
+    done();
+  }
 }
 """,
         ),

@@ -195,6 +195,88 @@ def test_banned_word_check_catches_case_variants():
     assert BANNED.search("This is SAFE") and BANNED.search("lgtm") and BANNED.search("Approved")
 
 
+# ---------------------------------------------------------------- fix round 1 shapes
+
+
+def rule(key: str) -> PackRule:
+    (found,) = [r for _, r in ALL_RULES if r.key == key]
+    return found
+
+
+# Every shape a rule must match appears in sample_bad and every near-miss in sample_good
+# (the live run in Task 5 checks each try/comparison line is matched / not matched).
+SHAPES = {
+    "no-bare-except": (
+        ["    except:\n        return None\n\n", "    except OSError:\n        return None\n    except:",
+         "    except:\n        data = None\n    else:\n        data = data.strip()\n    return",
+         "    except:\n        return None\n    finally:",
+         "    except:\n        data = None\n    else:\n        data = data.strip()\n    finally:"],
+        ["    except OSError:", "    except Exception:\n        return None\n    finally:",
+         "    except (ValueError, KeyError):\n        data = None\n    else:",
+         "        return handle.read()\n    finally:"],
+    ),
+    "no-empty-catch": (
+        ["  } catch (err) {\n  }\n  return", "  } catch {\n  }\n  return",
+         "  } catch (err) {\n  } finally {", "  } catch {\n  } finally {",
+         "  } catch (err) {\n    // ignore\n  }"],
+        ["  } catch (err) {\n    logger.warn", "  } catch {\n    logger.warn(\"invalid JSON\");\n  } finally {",
+         "    return JSON.parse(text);\n  } finally {"],
+    ),
+    "dart-no-empty-catch": (
+        ["  } catch (e) {\n  }\n  return", "  } catch (e, st) {\n  }",
+         "  } on FormatException catch (e) {\n  }", "  } on FormatException catch (e, st) {\n  }",
+         "  } on FormatException {\n  }", "  } catch (e) {\n  } finally {",
+         "  } catch (e) {\n    // ignore\n  }"],
+        ["  } catch (e, st) {\n    log.warning", "  } on FormatException {\n    log.warning",
+         "    return int.parse(text);\n  } finally {"],
+    ),
+    "no-double-equals": (
+        ["value == 0;", "value != '';", "value == undefined;"],
+        ["value === 0;", "value !== '';", "value == null;", "value != null;", "null == value;",
+         "null != value;"],
+    ),
+}
+
+
+@pytest.mark.parametrize("key", sorted(SHAPES))
+def test_samples_cover_every_shape(key):
+    r = rule(key)
+    bad, good = SHAPES[key]
+    for shape in bad:
+        assert shape in r.sample_bad, shape
+    for shape in good:
+        assert shape in r.sample_good, shape
+
+
+def test_empty_catch_rules_are_low_and_explain_comment_only_handlers():
+    for key in ("no-empty-catch", "dart-no-empty-catch"):
+        r = rule(key)
+        assert r.severity == "low"
+        assert "only a comment is still flagged" in r.guidance
+
+
+def test_try_rules_cover_finally_and_else_tails():
+    bare = validate_semgrep_rule(rule("no-bare-except").semgrep_yaml)["pattern-either"]
+    assert len(bare) == 4
+    tails = [p["pattern"] for p in bare]
+    assert sum("else:" in t for t in tails) == 2 and sum("finally:" in t for t in tails) == 2
+    js = [p["pattern"] for p in validate_semgrep_rule(rule("no-empty-catch").semgrep_yaml)["pattern-either"]]
+    assert sum("finally" in t for t in js) == 2 and len(js) == 4
+    dart = [
+        p["pattern"]
+        for p in validate_semgrep_rule(rule("dart-no-empty-catch").semgrep_yaml)["pattern-either"]
+    ]
+    assert len(dart) == 10 and sum("finally" in t for t in dart) == 5
+    assert any("catch ($ERR, $STACK)" in t for t in dart)
+    assert any("on $TYPE {" in t for t in dart)
+
+
+def test_double_equals_allows_reversed_null():
+    body = validate_semgrep_rule(rule("no-double-equals").semgrep_yaml)["patterns"]
+    nots = {p["pattern-not"] for p in body if "pattern-not" in p}
+    assert nots == {"$A == null", "$A != null", "null == $B", "null != $B"}
+
+
 # ---------------------------------------------------------------- lookup / summaries
 
 
