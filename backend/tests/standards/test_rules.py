@@ -1083,3 +1083,14 @@ def test_validate_rendered_duplicate_key():
 
 def test_validate_rendered_size_cap():
     assert _code(validate_rendered, _rendered() + "#" * R.RENDERED_MAX) == "too_large"
+
+
+def test_validate_severity():
+    from app.standards.rules import SEVERITIES, RuleError, validate_severity
+
+    for sev in SEVERITIES:
+        assert validate_severity(sev) == sev
+    for bad in ("urgent", "", "HIGH", None, 3, ["high"]):
+        with pytest.raises(RuleError) as exc:
+            validate_severity(bad)
+        assert exc.value.code == "bad_severity"

@@ -12,7 +12,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -23,6 +23,7 @@ from app.standards.rules import (
     ValidatedRule,
     build_semgrep_yaml,
     validate_rule_fields,
+    validate_severity,
 )
 
 KEY_INDEXES = frozenset({"uq_standard_rules_org_key", "uq_standard_rules_project_key"})
@@ -30,6 +31,14 @@ KEY_INDEXES = frozenset({"uq_standard_rules_org_key", "uq_standard_rules_project
 
 class KeyExists(Exception):
     """A rule with this key already exists at the same level."""
+
+
+class NotActive(Exception):
+    """An override targets a project row that is not active (suggested or rejected)."""
+
+
+class AdoptConflict(Exception):
+    """A concurrent adoption keeps winning the unique index; the caller may retry later."""
 
 
 class NotASuggestion(Exception):
@@ -87,7 +96,11 @@ def _is_key_violation(exc: IntegrityError) -> bool:
 
 
 def detected_ecosystems(session: Session, project: Project) -> set[str] | None:
-    """Ecosystems of the project's latest ready snapshot, or None when unknown/empty."""
+    """Ecosystems of the project's latest ready snapshot, or None when unknown/empty.
+
+    A snapshot whose ecosystems are all unknown to the rules (for example ``["go"]``) is
+    NOT treated as empty: it filters out every rule, because no rule ecosystem matches.
+    """
     snap = session.scalars(
         select(Snapshot)
         .where(
@@ -111,21 +124,21 @@ def resolve_effective(
     session: Session, project: Project, *, kinds: Collection[str] | None = None
 ) -> list[tuple[StandardRule, str]]:
     """(rule, scope) pairs, scope ``org`` or ``project``; two queries, resolved in Python."""
-    org_rows = session.scalars(
+    rows = session.scalars(
         select(StandardRule).where(
             StandardRule.organization_id == project.organization_id,
-            StandardRule.project_id.is_(None),
+            or_(StandardRule.project_id.is_(None), StandardRule.project_id == project.id),
         )
     ).all()
-    project_rows = session.scalars(
-        select(StandardRule).where(
-            StandardRule.organization_id == project.organization_id,
-            StandardRule.project_id == project.id,
-        )
-    ).all()
-    merged: dict[str, tuple[StandardRule, str]] = {r.key: (r, "org") for r in org_rows}
-    for r in project_rows:
-        merged[r.key] = (r, "project")  # an override wins even when it is disabled
+    merged: dict[str, tuple[StandardRule, str]] = {}
+    for r in rows:
+        if r.project_id is None:
+            merged[r.key] = (r, "org")
+    for r in rows:
+        # An override wins even when disabled, but a pending (suggested) or rejected
+        # project row never shadows the organisation rule.
+        if r.project_id is not None and r.status == "active":
+            merged[r.key] = (r, "project")
 
     ecosystems = detected_ecosystems(session, project)
     out = []
@@ -150,13 +163,8 @@ def effective_rules(
 # ---------------------------------------------------------------- packs
 
 
-def adopt_pack(
-    session: Session, organization_id: uuid.UUID, pack_id: str, *, now: datetime
-) -> AdoptResult:
-    pack = get_pack(pack_id)
-    if pack is None:
-        raise KeyError(pack_id)
-    existing = set(
+def _org_keys(session: Session, organization_id: uuid.UUID) -> set[str]:
+    return set(
         session.scalars(
             select(StandardRule.key).where(
                 StandardRule.organization_id == organization_id,
@@ -164,6 +172,12 @@ def adopt_pack(
             )
         )
     )
+
+
+def _adopt_once(
+    session: Session, organization_id: uuid.UUID, pack, existing: set[str], now: datetime
+) -> AdoptResult:
+    existing = set(existing)
     created = skipped = 0
     with session.begin_nested():
         for pr in pack.rules:
@@ -194,6 +208,29 @@ def adopt_pack(
             existing.add(rule.key)
             created += 1
     return AdoptResult(created, skipped)
+
+
+def adopt_pack(
+    session: Session, organization_id: uuid.UUID, pack_id: str, *, now: datetime
+) -> AdoptResult:
+    """Copy a pack into the organisation level, skipping keys already there.
+
+    Atomic (one savepoint per attempt). If a concurrent adoption wins the unique index, the
+    keys are re-read and the adoption retried once; a second conflict raises ``AdoptConflict``.
+    """
+    pack = get_pack(pack_id)
+    if pack is None:
+        raise KeyError(pack_id)
+    for attempt in (1, 2):
+        existing = _org_keys(session, organization_id)
+        try:
+            return _adopt_once(session, organization_id, pack, existing, now)
+        except IntegrityError as exc:
+            if not _is_key_violation(exc):
+                raise
+            if attempt == 2:
+                raise AdoptConflict() from None
+    raise AdoptConflict()  # unreachable
 
 
 # ---------------------------------------------------------------- writes
@@ -253,10 +290,13 @@ def update_rule(
     severity: str,
     guidance: str | None,
     semgrep_yaml: str | None,
-    enabled: bool,
+    enabled: bool | None,
     now: datetime,
 ) -> StandardRule:
-    """Replace the editable fields; status is unchanged (a suggestion stays a suggestion)."""
+    """Replace the editable fields; status is unchanged (a suggestion stays a suggestion).
+
+    ``enabled=None`` keeps the stored value.
+    """
     rule, _ = validate_fields(
         key=row.key,
         title=title,
@@ -267,7 +307,8 @@ def update_rule(
         semgrep_yaml=semgrep_yaml,
     )
     _apply(row, rule, semgrep_yaml)
-    row.enabled = enabled
+    if enabled is not None:
+        row.enabled = enabled
     row.updated_at = now
     session.flush()
     return row
@@ -292,15 +333,7 @@ def patch_rule(
 
 
 def _check_severity(severity: str) -> None:
-    validate_rule_fields(
-        key="validate-only",
-        title="validate",
-        kind="guidance",
-        ecosystem="python",
-        severity=severity,
-        guidance="x",
-        semgrep_yaml=None,
-    )
+    validate_severity(severity)
 
 
 def set_suggestion_status(
@@ -347,6 +380,8 @@ def override_rule(
             StandardRule.key == key,
         )
     ).first()
+    if row is not None and row.status != "active":
+        raise NotActive()
     if row is None:
         row = StandardRule(
             organization_id=project.organization_id,
@@ -380,7 +415,9 @@ def override_rule(
 
 
 __all__ = [
+    "AdoptConflict",
     "AdoptResult",
+    "NotActive",
     "KeyExists",
     "NotASuggestion",
     "RuleError",

@@ -2,12 +2,12 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.responses import JSONResponse
@@ -65,37 +65,45 @@ router = APIRouter(
 )
 
 
+# Length caps run before any parsing; rules.py's own limits stay as the second line of defence.
+KeyStr = Annotated[str, Field(max_length=64)]
+TitleStr = Annotated[str, Field(max_length=120)]
+EnumStr = Annotated[str, Field(max_length=16)]
+GuidanceStr = Annotated[str, Field(max_length=1500)]
+YamlStr = Annotated[str, Field(max_length=8000)]
+
+
 class RuleIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     project_id: uuid.UUID | None = None
-    key: str
-    title: str
-    kind: str
-    ecosystem: str
-    severity: str
-    guidance: str | None = None
-    semgrep_yaml: str | None = None
+    key: KeyStr
+    title: TitleStr
+    kind: EnumStr
+    ecosystem: EnumStr
+    severity: EnumStr
+    guidance: GuidanceStr | None = None
+    semgrep_yaml: YamlStr | None = None
     enabled: bool = True
 
 
 class RuleUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    title: str
-    kind: str
-    ecosystem: str
-    severity: str
-    guidance: str | None = None
-    semgrep_yaml: str | None = None
-    enabled: bool = True
+    title: TitleStr
+    kind: EnumStr
+    ecosystem: EnumStr
+    severity: EnumStr
+    guidance: GuidanceStr | None = None
+    semgrep_yaml: YamlStr | None = None
+    enabled: bool | None = None  # None keeps the stored value
 
 
 class RulePatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool | None = None
-    severity: str | None = None
+    severity: EnumStr | None = None
 
     @model_validator(mode="after")
     def _one(self) -> "RulePatch":
@@ -105,19 +113,19 @@ class RulePatch(BaseModel):
 
 
 class OverrideIn(RulePatch):
-    key: str
+    key: KeyStr
 
 
 class ValidateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: str
-    semgrep_yaml: str | None = None
-    guidance: str | None = None
-    key: str | None = None
-    title: str | None = None
-    ecosystem: str | None = None
-    severity: str | None = None
+    kind: EnumStr
+    semgrep_yaml: YamlStr | None = None
+    guidance: GuidanceStr | None = None
+    key: KeyStr | None = None
+    title: TitleStr | None = None
+    ecosystem: EnumStr | None = None
+    severity: EnumStr | None = None
 
 
 class RuleOut(BaseModel):
@@ -187,7 +195,10 @@ def adopt(pack_id: str, session: Session = Depends(get_session)) -> AdoptOut:
         raise HTTPException(status_code=404, detail="pack not found")
     org = get_or_create_default_org(session)
     with _tx(session):
-        result = service.adopt_pack(session, org.id, pack_id, now=_now())
+        try:
+            result = service.adopt_pack(session, org.id, pack_id, now=_now())
+        except service.AdoptConflict:
+            raise HTTPException(status_code=409, detail="adopt in progress") from None
     return AdoptOut(created=result.created, skipped=result.skipped)
 
 
@@ -333,6 +344,8 @@ def override_rule(
     project_id: uuid.UUID, body: OverrideIn, session: Session = Depends(get_session)
 ) -> StandardRule:
     project = _get_project(session, project_id)
+    not_active = False
+    row = None
     with _tx(session):
         try:
             row = service.override_rule(
@@ -345,6 +358,10 @@ def override_rule(
             )
         except service.KeyExists:
             raise HTTPException(status_code=409, detail="key exists") from None
+        except service.NotActive:
+            not_active = True  # nothing was written; answered after the transaction closes
+    if not_active:
+        raise HTTPException(status_code=409, detail="rule is not active")
     if row is None:
         raise HTTPException(status_code=404, detail="rule not found")
     return row

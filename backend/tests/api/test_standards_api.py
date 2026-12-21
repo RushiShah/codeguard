@@ -122,7 +122,6 @@ RULE_ERRORS = [
     (dict(kind="executable", guidance=None, semgrep_yaml="a: &x 1\nb: *x\n"), "bad_yaml"),
     (dict(kind="executable", guidance=None, semgrep_yaml="id: x\nlanguages: [python]\n"),
      "forbidden_key"),
-    (dict(kind="executable", guidance=None, semgrep_yaml="x" * 8001), "too_large"),
     (dict(kind="executable", guidance=None, semgrep_yaml="languages: [python]\n"), "bad_pattern"),
     (dict(kind="executable", guidance=None,
           semgrep_yaml="languages: [python]\npattern-regex: '(a+)+'\n"), "bad_regex"),
@@ -186,12 +185,17 @@ def test_extra_field_and_missing_field_422(api):
 
 
 def test_malformed_uuid_422(api):
-    for m, path in (("get", "/standards?project_id=zzz"), ("put", "/standards/zzz"),
-                    ("patch", "/standards/zzz"), ("delete", "/standards/zzz"),
-                    ("post", "/standards/zzz/accept"), ("post", "/standards/zzz/reject"),
-                    ("post", "/projects/zzz/standards/override")):
+    h = "HOSTILEZZ"
+    for m, path in (("get", f"/standards?project_id={h}"), ("put", f"/standards/{h}"),
+                    ("patch", f"/standards/{h}"), ("delete", f"/standards/{h}"),
+                    ("post", f"/standards/{h}/accept"), ("post", f"/standards/{h}/reject"),
+                    ("post", f"/projects/{h}/standards/override"),
+                    ("get", f"/standards?status={h}"), ("get", f"/standards?include={h}"),
+                    ("get", f"/standards?kind={h}")):
         kw = {"json": {"enabled": True, "key": "abc"}} if m in ("put", "patch", "post") else {}
-        assert getattr(api, m)(path, **kw).status_code == 422, path
+        r = getattr(api, m)(path, **kw)
+        assert r.status_code == 422, path
+        assert h not in r.text, path
 
 
 def test_put_edits_and_changes_kind(api, session):
@@ -206,7 +210,7 @@ def test_put_edits_and_changes_kind(api, session):
     assert j["key"] == "my-rule" and j["status"] == "active"
     back = api.put(f"/standards/{rid}", json=dict(
         title="G", kind="guidance", ecosystem="python", severity="low", guidance="g"))
-    assert back.json()["semgrep_yaml"] is None and back.json()["enabled"] is True
+    assert back.json()["semgrep_yaml"] is None and back.json()["enabled"] is False  # kept
 
 
 def test_put_validation_error_and_no_key_change(api, session):
@@ -218,6 +222,15 @@ def test_put_validation_error_and_no_key_change(api, session):
         title="x", kind="guidance", ecosystem="python", severity="low", guidance="g"),
         "key": "other"})
     assert r.status_code == 422
+
+
+def test_put_enabled_omitted_keeps_stored_value(api, session):
+    rid = api.post("/standards", json=body(enabled=False)).json()["id"]
+    upd = dict(title="x", kind="guidance", ecosystem="python", severity="low", guidance="g")
+    r = api.put(f"/standards/{rid}", json=upd)
+    assert r.status_code == 200 and r.json()["enabled"] is False
+    r = api.put(f"/standards/{rid}", json={**upd, "enabled": True})
+    assert r.json()["enabled"] is True
 
 
 def test_put_suggested_stays_suggested(api, session, org):
@@ -455,3 +468,73 @@ def test_401_without_auth(client, session, monkeypatch):
         r = getattr(client, m)(path, **({"json": js} if js is not None else {}))
         assert r.status_code == 401, (m, path)
     assert count(session) == 0
+
+
+def test_non_active_project_row_does_not_hide_org_rule(api, session, org):
+    p = mk_project(session)
+    mk_rule(session, org.id, key="k1", title="Org")
+    mk_rule(session, org.id, p, key="k1", status="suggested", origin="suggested", enabled=False)
+    eff = api.get(f"/standards?project_id={p.id}&include=effective").json()
+    assert [(x["title"], x["scope"]) for x in eff] == [("Org", "org")]
+
+
+@pytest.mark.parametrize("status", ["suggested", "rejected"])
+def test_override_over_non_active_project_row_409(api, session, org, status):
+    p = mk_project(session)
+    mk_rule(session, org.id, key="k1")
+    row = mk_rule(session, org.id, p, key="k1", status=status, origin="suggested",
+                  enabled=False)
+    r = api.post(f"/projects/{p.id}/standards/override",
+                 json={"key": "k1", "enabled": True, "severity": "high"})
+    assert r.status_code == 409 and r.json() == {"detail": "rule is not active"}
+    session.refresh(row)
+    assert row.enabled is False and row.severity == "medium" and row.status == status
+
+
+def test_adopt_conflict_409(api, session, org, monkeypatch):
+    from app.standards import service as svc
+
+    def boom(*a, **k):
+        raise svc.AdoptConflict()
+
+    monkeypatch.setattr(svc, "adopt_pack", boom)
+    r = api.post("/standards/packs/python-core/adopt")
+    assert r.status_code == 409 and r.json() == {"detail": "adopt in progress"}
+
+
+def test_huge_yaml_rejected_at_model_level_without_echo(api, session):
+    huge = "SECRETTOKEN" + "y" * 1_000_000
+    before = count(session)
+    for path, payload in (
+        ("/standards", body(kind="executable", guidance=None, semgrep_yaml=huge)),
+        ("/standards/validate", {"kind": "executable", "semgrep_yaml": huge}),
+    ):
+        r = api.post(path, json=payload)
+        assert r.status_code == 422
+        assert "SECRETTOKEN" not in r.text and len(r.text) < 1000
+        assert set(r.json()) == {"detail"}
+        assert all(set(e) == {"loc", "msg", "type"} for e in r.json()["detail"])
+    assert count(session) == before
+
+
+def test_length_boundaries(api, session):
+    pad = lambda n: BODY + "#" * (n - len(BODY) - 1) + "\n"  # noqa: E731
+    ok = api.post("/standards/validate", json={"kind": "executable", "semgrep_yaml": pad(8000)})
+    assert ok.status_code == 200
+    over = api.post("/standards/validate", json={"kind": "executable", "semgrep_yaml": pad(8001)})
+    assert over.status_code == 422 and "detail" in over.json() and "code" not in over.json()
+    cases = [
+        ("title", "t" * 121), ("key", "k" * 65), ("kind", "g" * 17), ("ecosystem", "p" * 17),
+        ("severity", "m" * 17), ("guidance", "g" * 1501),
+    ]
+    for field, value in cases:
+        r = api.post("/standards", json=body(**{field: value}))
+        assert r.status_code == 422 and "code" not in r.json(), field
+        assert value not in r.text
+    r = api.post("/standards", json=body(title="t" * 120, guidance="g" * 1500, key="k" * 64))
+    assert r.status_code == 201  # the maximum lengths are accepted
+    r = api.patch(f"/standards/{uuid.uuid4()}", json={"severity": "m" * 17})
+    assert r.status_code == 422 and "code" not in r.json()
+    r = api.post(f"/projects/{uuid.uuid4()}/standards/override",
+                 json={"key": "k" * 65, "enabled": True})
+    assert r.status_code == 422

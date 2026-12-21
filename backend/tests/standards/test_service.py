@@ -173,7 +173,7 @@ def test_deleting_org_rule_keeps_project_only_rule(session):
     assert r.title == "Proj"
 
 
-def test_effective_uses_at_most_four_queries(session):
+def test_effective_uses_at_most_two_queries(session):
     from sqlalchemy import event
 
     org = get_or_create_default_org(session)
@@ -184,7 +184,7 @@ def test_effective_uses_at_most_four_queries(session):
     conn = session.connection()
     event.listen(conn, "before_cursor_execute", lambda *a: n.append(1))
     effective_rules(session, p)
-    assert len(n) <= 3  # org rows, project rows, latest snapshot
+    assert len(n) <= 2  # org+project rows in one query, latest snapshot
 
 
 # ---------------------------------------------------------------- adopt_pack
@@ -267,3 +267,84 @@ def test_adopt_org_scoped(session):
     adopt_pack(session, other.id, "python-core", now=NOW)
     res = adopt_pack(session, org.id, "python-core", now=NOW)
     assert res.skipped == 0
+
+
+def test_non_active_project_row_never_shadows_org_rule(session):
+    org = get_or_create_default_org(session)
+    p = mk_project(session)
+    mk_rule(session, org.id, key="k1", title="Org")
+    mk_rule(session, org.id, p, key="k1", title="Sug", status="suggested", origin="suggested",
+            enabled=False)
+    mk_rule(session, org.id, p, key="k2", title="Rej", status="rejected", enabled=False)
+    mk_rule(session, org.id, key="k2", title="Org2")
+    mk_rule(session, org.id, p, key="k3", title="Sug3", status="suggested", origin="suggested")
+    got = {r.key: r.title for r in effective_rules(session, p)}
+    assert got == {"k1": "Org", "k2": "Org2"}
+
+
+def test_unknown_only_ecosystems_filter_everything(session):
+    org = get_or_create_default_org(session)
+    p = mk_project(session)
+    mk_snapshot(session, p, ["go"])
+    mk_rule(session, org.id, key="py")
+    assert effective_rules(session, p) == []
+
+
+def test_override_over_non_active_project_row_raises(session):
+    org = get_or_create_default_org(session)
+    p = mk_project(session)
+    mk_rule(session, org.id, key="k1")
+    row = mk_rule(session, org.id, p, key="k1", status="suggested", origin="suggested",
+                  enabled=False)
+    with pytest.raises(service.NotActive):
+        service.override_rule(session, p, key="k1", enabled=True, severity="high", now=NOW)
+    session.refresh(row)
+    assert row.enabled is False and row.severity == "medium"
+
+
+def _race_keys(monkeypatch, session, org_id, always):
+    real = service._org_keys
+    calls = []
+
+    def racing(sess, oid):
+        calls.append(1)
+        keys = real(sess, oid)
+        if always or len(calls) == 1:
+            mk_rule(sess, oid, key=PACKS["python-core"].rules[1].key, origin="custom")
+        return keys
+
+    monkeypatch.setattr(service, "_org_keys", racing)
+    return calls
+
+
+def test_adopt_race_retries_once_and_skips(session, monkeypatch):
+    org = get_or_create_default_org(session)
+    calls = _race_keys(monkeypatch, session, org.id, always=False)
+    n = len(PACKS["python-core"].rules)
+    res = adopt_pack(session, org.id, "python-core", now=NOW)
+    assert len(calls) == 2
+    assert (res.created, res.skipped) == (n - 1, 1)
+    assert session.query(StandardRule).filter_by(organization_id=org.id).count() == n
+
+
+def test_adopt_race_persisting_raises_conflict(session, monkeypatch):
+    org = get_or_create_default_org(session)
+    _race_keys(monkeypatch, session, org.id, always=True)
+    # second attempt also reads a stale (empty) key set -> conflict again
+    monkeypatch.setattr(
+        service, "_org_keys", lambda sess, oid: set()
+    )
+    mk_rule(session, org.id, key=PACKS["python-core"].rules[1].key)
+    with pytest.raises(service.AdoptConflict):
+        adopt_pack(session, org.id, "python-core", now=NOW)
+    assert session.query(StandardRule).filter_by(organization_id=org.id).count() == 1
+
+
+def test_update_rule_enabled_none_keeps_value(session):
+    org = get_or_create_default_org(session)
+    row = mk_rule(session, org.id, key="key-1", enabled=False)
+    service.update_rule(
+        session, row, title="T2", kind="guidance", ecosystem="python", severity="low",
+        guidance="g", semgrep_yaml=None, enabled=None, now=NOW,
+    )
+    assert row.enabled is False and row.title == "T2"

@@ -127,6 +127,13 @@ def _check_key(key: object) -> str:
     return key  # type: ignore[return-value]
 
 
+def validate_severity(severity: object) -> str:
+    """Check a severity on its own (PATCH / override); raises ``RuleError('bad_severity')``."""
+    if not isinstance(severity, str) or severity not in SEVERITIES:
+        raise RuleError("bad_severity")
+    return severity
+
+
 def _check_title(title: object) -> str:
     if not isinstance(title, str) or _has_bad_char(title, allow_newline_tab=False):
         raise RuleError("bad_title")
