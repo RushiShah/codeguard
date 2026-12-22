@@ -84,14 +84,15 @@ def env(sf, tmp_path, monkeypatch):
     s = get_settings()
     monkeypatch.setattr(s, "jwt_secret", secrets.token_hex(32))
     settings = Settings(
-        github_token=TOKEN, ai_provider="anthropic", ai_model="m", tools_enabled=["semgrep"]
+        github_token=TOKEN, ai_provider="anthropic", ai_model="m", tools_enabled=["semgrep", "gitleaks"]
     )
     store = LocalSnapshotStore(tmp_path / "snaps")
 
     def stage(session, store_, scan, cfg):
         real_run_scan_tools(
             session, store_, scan, cfg,
-            run=lambda spec, st: ContainerResult("ok", 0, SAMPLE.read_bytes(), 7),
+            run=lambda spec, st: ContainerResult(
+                "ok", 0, b"[]" if "gitleaks" in spec.image else SAMPLE.read_bytes(), 7),
         )
 
     monkeypatch.setattr(worker, "run_scan_tools", stage)
@@ -155,7 +156,7 @@ def test_full_chain_full_ai(env):
     assert d["status"] == "ready" and d["ai_status"] == "done" and d["ai_model"] == "m-1"
     assert d["project_name"] == "demo" and d["privacy_mode"] == "full_ai"
     assert d["snapshot_ref"].startswith("zip:")
-    assert [t["tool"] for t in d["tool_runs"]] == ["semgrep"]
+    assert sorted(t["tool"] for t in d["tool_runs"]) == ["gitleaks", "semgrep"]
     assert d["counts"]["by_tool"].get("ai") == 1
     assert d["counts"]["by_source"] == {"tool_confirmed": 3, "ai_suspected": 1}
     assert d["likely_false_positive"] == 1  # F1 triaged; 4 tool findings in all

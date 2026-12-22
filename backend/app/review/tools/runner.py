@@ -573,7 +573,8 @@ def run_tools_on_snapshot(
 
     No changed ranges (every finding has ``in_diff`` False, so the cap keeps the highest
     severity first, then path order). Secret lines come only from this run's secret-tool
-    findings. The caller owns persistence and the transaction."""
+    findings. The caller owns persistence and the transaction, and guarantees the
+    precondition that ``project`` owns ``snapshot_id`` (it is not re-checked here)."""
     selected = list(_select_adapters(settings) if adapters is None else adapters)
     started = clock()
     names = [bounded(a.name, _TOOL_MAX) for a in selected]

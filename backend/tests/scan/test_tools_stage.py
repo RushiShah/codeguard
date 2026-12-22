@@ -147,3 +147,37 @@ def test_enqueue_scan_dedupes(session, store, ctx):
     assert job.kind == "scan_tools" and job.dedupe_key == str(scan.id)
     assert job.payload == {"scan_id": str(scan.id)}
     assert enqueue_scan(session, scan) is None
+
+
+def test_snippets_are_redacted_when_gitleaks_did_not_cover_them(
+    session, store, ctx, monkeypatch
+):
+    from app.review.tools.types import ContainerResult
+    from app.scan import export, report
+
+    secret = "Zq9" * 4
+    line = f'password = "{secret}"'
+    text = f"def f():\n    {line}\n    return 1\n"
+    finding = f("app.py", 2, snippet=f"def f():\n    {line}\n    return 1", title=line,
+                why=line, fix=line)
+    monkeypatch.setitem(runner_mod.BUILTIN_ADAPTERS, "fake", FakeAdapter(findings=[finding]))
+    monkeypatch.setitem(
+        runner_mod.BUILTIN_ADAPTERS, "gitleaks",
+        FakeAdapter(name="gitleaks", image="img/gitleaks:1"),
+    )
+    scan = make_scan(session, store, ctx, files={"app.py": text.encode()})
+    run = FakeRun(results={"img/gitleaks:1": ContainerResult("timeout", None, b"", 5)})
+    run_scan_tools(session, store, scan, Settings(tools_enabled=["gitleaks", "fake"]), run=run)
+    runs = {r.tool: r.status for r in rows(session, scan, ScanToolRun)}
+    assert runs["gitleaks"] == "timeout" and runs["fake"] == "ok"
+    [fd] = rows(session, scan, ScanFinding)
+    stored = " ".join(filter(None, [fd.snippet, fd.title, fd.description, fd.why,
+                                    fd.suggested_fix]))
+    assert secret not in stored
+    assert fd.snippet.count("\n") == 2  # line count kept
+    detail = report.scan_detail(session, scan.organization_id, scan.id)
+    top = report.top_findings(session, scan.id, 10)
+    page = report.findings_page(session, scan.id, limit=export.MAX_RENDERED, offset=0)
+    md = export.render_markdown(
+        detail, [report.ScanFindingOut.model_validate(r) for r in top], page.items)
+    assert secret not in md

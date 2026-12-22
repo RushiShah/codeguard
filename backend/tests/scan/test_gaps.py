@@ -32,6 +32,7 @@ def test_file_too_large():
     files = OK + [("big.js", SEMGREP_MAX_BYTES + 1, False), ("edge.js", SEMGREP_MAX_BYTES, False)]
     g = kinds(compute_tool_gaps(files, [res()], 2000))["file_too_large"]
     assert g["count"] == 1 and g["examples"] == ["big.js"]
+    assert g["detail"].endswith("are skipped by Semgrep") and "tools" not in g["detail"]
 
 
 def test_binary_skipped_and_big_binary_not_too_large():

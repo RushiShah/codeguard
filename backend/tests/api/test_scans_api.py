@@ -438,6 +438,18 @@ def test_export_headers_and_structure(api, session):
     assert "AI-suggested, untrusted" in md and "AI wrote this" in md
 
 
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_export_of_unfinished_scan_is_409(api, session, status):
+    sc = mk_scan(session, mk_project(session), status=status)
+    r = api.get(f"/scans/{sc.id}/export.md")
+    assert r.status_code == 409 and r.json()["detail"] == "Scan is not finished"
+
+
+def test_export_of_failed_scan_still_works(api, session):
+    sc = mk_scan(session, mk_project(session), status="failed")
+    assert api.get(f"/scans/{sc.id}/export.md").status_code == 200
+
+
 def test_export_hostile_values_stay_fenced(api, session):
     sc = mk_scan(session, mk_project(session, name="p`` ` | name"))
     nasty = "src/`a`|``b```|é日本.py"
@@ -464,7 +476,6 @@ def test_export_hostile_values_stay_fenced(api, session):
             fences += 1
             i = j
         else:
-            assert not lines[i].startswith("#") or lines[i].startswith("# ") or True
             assert "|" not in lines[i], lines[i]  # no table syntax outside fences
             assert "injected" not in lines[i]
         i += 1

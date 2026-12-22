@@ -158,6 +158,8 @@ def export_markdown(
     settings: Settings = Depends(get_settings),
 ) -> Response:
     detail = _detail(session, scan_id)
+    if detail.status in ("queued", "running"):
+        raise HTTPException(status_code=409, detail="Scan is not finished")
     top_rows = report.top_findings(session, scan_id, _top_limit(settings, None))
     page = report.findings_page(
         session, scan_id, limit=export.MAX_RENDERED, offset=0

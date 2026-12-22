@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.ingestion.store import SnapshotStore
 from app.models import Job, Project, Scan, ScanFinding, ScanToolRun, Snapshot, SnapshotFile
+from app.review.ai.context import redact_text
 from app.review.jobs import enqueue
 from app.review.tools.runner import run_tools_on_snapshot
 from app.review.tools.sandbox import run_container
@@ -24,6 +25,12 @@ log = logging.getLogger(__name__)
 
 def enqueue_scan(session: Session, scan: Scan) -> Job | None:
     return enqueue(session, "scan_tools", str(scan.id), {"scan_id": str(scan.id)})
+
+
+def _safe(text):
+    """Line-preserving redaction of stored tool text: the runner masks a snippet only
+    against the secret tool's lines, which are missing when that tool did not run."""
+    return redact_text(text) if isinstance(text, str) and text else text
 
 
 def run_scan_tools(
@@ -77,9 +84,11 @@ def run_scan_tools(
             session.add(ScanFinding(
                 organization_id=scan.organization_id, scan_id=scan.id, tool=r.tool,
                 rule_id=fd.rule_id, severity=fd.severity, confidence=fd.confidence,
-                source="tool_confirmed", title=fd.title, description=fd.description,
+                source="tool_confirmed", title=_safe(fd.title),
+                description=_safe(fd.description),
                 path=fd.path, start_line=fd.start_line, end_line=fd.end_line,
-                snippet=fd.snippet, why=fd.why, suggested_fix=fd.suggested_fix,
+                snippet=_safe(fd.snippet), why=_safe(fd.why),
+                suggested_fix=_safe(fd.suggested_fix),
                 fingerprint=sf.fingerprint, triage=None, hotspot_rank=None,
             ))
     scan.gaps = compute_tool_gaps(files, results, cap)

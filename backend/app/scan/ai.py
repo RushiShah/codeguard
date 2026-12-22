@@ -8,7 +8,10 @@ organization. Order:
 2. Gates, each ending with ``ai_status`` set and no provider call: a ``tools_only`` (or any
    non-``full_ai``) project (``skipped_privacy``), checked before the provider factory and
    before any file is read for the prompt; a blank ``ai_provider`` (``disabled``); the
-   monthly token cap (``budget_exceeded``); the factory's ``LLMNotConfigured``
+   monthly token cap (``budget_exceeded``); a secret scan (every ``SECRET_TOOLS`` tool) that
+   is missing, not ``ok`` or capped (``findings_total != findings_stored``), which fails
+   closed as ``unavailable`` / ``secret_scan_incomplete`` before the factory is called;
+   the factory's ``LLMNotConfigured``
    (``unavailable``).
 3. Hotspots (``rank_hotspots``), whatever the gates said: they rank the report too.
 4. Only when no gate stopped it, one prompt: at most ``scan_ai_max_files`` hotspot files,
@@ -26,6 +29,9 @@ organization. Order:
    still ``running``, replaces the scan's AI findings and triage, the hotspot ranks, the
    AI fields, stats and gaps, and ends the scan ``ready``. Model text is stored only
    through ``_Sanitizer``. When the AI did not run, an ``ai_not_run`` gap says why.
+
+A usage row is lost if the worker's lease is lost or the result write fails after the
+call (the monthly cap can undercount; ``scan_report`` is never re-run).
 """
 import hashlib
 import logging
@@ -41,7 +47,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.ingestion.store import SnapshotStore
-from app.models import LlmUsage, Project, Scan, ScanFinding, Snapshot
+from app.models import LlmUsage, Project, Scan, ScanFinding, ScanToolRun, Snapshot
 from app.review import reviewer
 from app.review.ai import provider as ai_provider
 from app.review.ai.context import PREAMBLE, _Sanitizer, redact_text
@@ -208,6 +214,7 @@ class _Prompt:
     refs: dict[str, uuid.UUID] = field(default_factory=dict)
     dropped: list[str] = field(default_factory=list)  # raw paths dropped for the budget
     truncated: list[str] = field(default_factory=list)  # raw paths cut short
+    not_sent: list[str] = field(default_factory=list)  # raw paths with no line that fit
     stats: dict = field(default_factory=dict)
 
 
@@ -255,10 +262,11 @@ def _build_prompt(
                 break
             used += len(row) + (1 if numbered else 0)
             numbered.append(row)
+        if not numbered:
+            prompt.not_sent.append(hs.path)  # empty, or the first line alone is too long
+            continue
         if len(numbered) < len(sent):
             prompt.truncated.append(hs.path)
-        if not numbered:
-            continue
         sent = sent[:len(numbered)]
         rows = sorted(by_path.get(hs.path, []), key=lambda f: (
             _SEVERITY_RANK.get(f.severity, len(_SEVERITY_RANK)), f.start_line, f.end_line,
@@ -491,9 +499,22 @@ class _Ai:
     stats: dict = field(default_factory=dict)
 
 
+def _secret_scan_complete(session: Session, scan: Scan) -> bool:
+    """True only when every secret tool ran ``ok`` and all its findings were stored (so
+    ``secret_lines`` covers every secret line); otherwise nothing may go to the provider."""
+    runs = {r.tool: r for r in session.scalars(
+        select(ScanToolRun).where(ScanToolRun.scan_id == scan.id)
+    )}
+    for name in SECRET_TOOLS:
+        r = runs.get(name)
+        if r is None or r.status != "ok" or r.findings_total != r.findings_stored:
+            return False
+    return True
+
+
 def _gate(
     session: Session, project: Project, settings: Settings,
-    factory: Callable[[Settings], LLMProvider] | None, at: datetime,
+    factory: Callable[[Settings], LLMProvider] | None, at: datetime, scan: Scan,
 ) -> tuple[_Ai | None, LLMProvider | None]:
     if project.privacy_mode != "full_ai":
         return _Ai("skipped_privacy"), None  # tools_only, or unknown: nothing leaves
@@ -501,6 +522,8 @@ def _gate(
         return _Ai("disabled"), None
     if reviewer.tokens_this_month(session, at) >= settings.ai_monthly_token_cap:
         return _Ai("budget_exceeded"), None
+    if not _secret_scan_complete(session, scan):
+        return _Ai("unavailable", "secret_scan_incomplete"), None  # fail closed
     make = factory if factory is not None else ai_provider.get_provider  # call-time lookup
     try:
         return None, make(settings)
@@ -621,13 +644,14 @@ def _store(
     gaps = [g for g in (scan.gaps or []) if not (
         isinstance(g, dict) and g.get("kind") in _PER_GAP
     )] + list(hotspot_gaps)
-    if done and (prompt.dropped or prompt.truncated):
+    if done and (prompt.dropped or prompt.truncated or prompt.not_sent):
         n_drop, n_cut = len(prompt.dropped), len(prompt.truncated)
+        n_skip = len(prompt.not_sent)
         gaps.append(_gap(
-            "ai_partial", n_drop + n_cut,
+            "ai_partial", n_drop + n_cut + n_skip,
             f"AI pass partial: {n_drop} hotspot file(s) dropped for the input budget, "
-            f"{n_cut} cut short",
-            prompt.dropped + prompt.truncated,
+            f"{n_cut} cut short, {n_skip} not sent",
+            prompt.dropped + prompt.truncated + prompt.not_sent,
         ))
     if ai.status != "done":
         gaps.append(_gap("ai_not_run", 1, f"AI pass not run: {ai.status}"))
@@ -687,7 +711,7 @@ def run_scan_ai(
                 range(r.start_line, max(r.end_line, r.start_line) + 1)
             )
 
-    ai, llm = _gate(session, project, settings, provider_factory, at)
+    ai, llm = _gate(session, project, settings, provider_factory, at, scan)
     hotspots, hotspot_gaps = rank_hotspots(session, store, scan, settings)
     if ai is None:
         ai = _call(session, store, scan, project, settings, llm, hotspots, tool_rows,

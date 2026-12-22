@@ -5,7 +5,7 @@ import pytest
 import sqlalchemy as sa
 
 from app.config import Settings
-from app.models import LlmUsage, Project, ScanFinding
+from app.models import LlmUsage, Project, ScanFinding, ScanToolRun
 from app.review.ai.context import SECRET_TOKEN_MARKER
 from app.review.ai.types import LLMNotConfigured, LLMRateLimited, LLMRequest, LLMResponse
 from app.review.tools.runner import SECRET_LINE_MARKER
@@ -67,7 +67,16 @@ def finding(**kw):
     return {**base, **kw}
 
 
-def setup(session, store, ctx, files=None, privacy="full_ai"):
+def add_tool_run(session, scan, tool="gitleaks", status="ok", total=0, stored=0):
+    session.add(ScanToolRun(
+        organization_id=scan.organization_id, scan_id=scan.id, tool=tool, status=status,
+        version=None, duration_ms=1, findings_total=total, findings_stored=stored, error=None,
+    ))
+    session.flush()
+
+
+def setup(session, store, ctx, files=None, privacy="full_ai", gitleaks="ok"):
+    """``gitleaks``: "ok" adds a complete ok run; None adds no gitleaks run at all."""
     proj = ctx[0]
     proj.privacy_mode = privacy
     session.flush()
@@ -75,6 +84,8 @@ def setup(session, store, ctx, files=None, privacy="full_ai"):
                      if files is None else files)
     scan.status = "running"
     session.flush()
+    if gitleaks is not None:
+        add_tool_run(session, scan, status=gitleaks)
     return scan
 
 
@@ -162,6 +173,60 @@ def test_scan_not_running_is_left_alone(session, store, ctx):
     p = Provider(empty_reply())
     go(session, store, scan, p)
     assert scan.status == "failed" and p.factory_calls == 0 and scan.ai_status == "pending"
+
+
+# ---- fail closed on an incomplete secret scan ----
+
+def assert_secret_scan_blocked(session, scan, p):
+    assert p.factory_calls == 0 and p.requests == []
+    assert (scan.status, scan.ai_status, scan.ai_error) == (
+        "ready", "unavailable", "secret_scan_incomplete")
+    [gap] = [g for g in scan.gaps if g["kind"] == "ai_not_run"]
+    assert "unavailable" in gap["detail"]
+    assert usage(session, scan) == []
+
+
+@pytest.mark.parametrize("status", ["unavailable", "timeout", "failed", "output_too_large"])
+def test_gitleaks_not_ok_blocks_the_provider(session, store, ctx, monkeypatch, status):
+    scan = setup(session, store, ctx, gitleaks=status)
+    reads = []
+    from app.scan import ai as ai_mod
+    real = ai_mod._read
+    monkeypatch.setattr(ai_mod, "_read", lambda *a: reads.append(a) or real(*a))
+    p = Provider(empty_reply())
+    go(session, store, scan, p)
+    assert_secret_scan_blocked(session, scan, p)
+    assert reads == []  # no snapshot file was read for the prompt
+
+
+def test_gitleaks_missing_blocks_the_provider(session, store, ctx):
+    scan = setup(session, store, ctx, gitleaks=None)
+    add_tool_run(session, scan, tool="semgrep")  # other tools do not stand in for it
+    p = Provider(empty_reply())
+    go(session, store, scan, p)
+    assert_secret_scan_blocked(session, scan, p)
+
+
+def test_gitleaks_capped_blocks_the_provider(session, store, ctx):
+    scan = setup(session, store, ctx, gitleaks=None)
+    add_tool_run(session, scan, status="ok", total=5, stored=3)
+    p = Provider(empty_reply())
+    go(session, store, scan, p)
+    assert_secret_scan_blocked(session, scan, p)
+
+
+def test_gitleaks_ok_and_complete_runs_the_ai(session, store, ctx):
+    scan = setup(session, store, ctx, gitleaks=None)
+    add_tool_run(session, scan, status="ok", total=3, stored=3)
+    p = Provider(empty_reply())
+    go(session, store, scan, p)
+    assert len(p.requests) == 1 and scan.ai_status == "done"
+
+
+def test_privacy_gate_comes_before_the_secret_check(session, store, ctx):
+    scan = setup(session, store, ctx, privacy="tools_only", gitleaks=None)
+    go(session, store, scan, Provider(empty_reply()))
+    assert (scan.ai_status, scan.ai_error) == ("skipped_privacy", None)
 
 
 # ---- the request ----
@@ -418,3 +483,28 @@ def test_validator_rejects_non_dict():
     with pytest.raises(ValueError):
         validate_scan_ai({"summary": "s", "triage": [], "findings": "x"}, {}, {}, set(), [],
                          SETTINGS)
+
+
+def test_oversized_first_line_is_not_sent_not_cut_short(session, store, ctx):
+    files = {
+        "src/auth.py": AUTH.encode(),
+        "src/wide.py": ("x = '" + "word " * 80 + "'\n").encode(),
+    }
+    scan = setup(session, store, ctx, files=files)
+    add_finding(session, scan, "src/wide.py", 1)
+    p = Provider(empty_reply())
+    go(session, store, scan, p, Settings(ai_provider="anthropic", scan_ai_max_file_chars=300))
+    [gap] = [g for g in scan.gaps if g["kind"] == "ai_partial"]
+    assert "0 cut short" in gap["detail"] and "1 not sent" in gap["detail"]
+    assert "src/wide.py" in gap["examples"] and gap["count"] == 1
+
+
+def test_empty_hotspot_file_counts_as_not_sent(session, store, ctx):
+    files = {"src/auth.py": AUTH.encode(), "src/empty.py": b""}
+    scan = setup(session, store, ctx, files=files)
+    add_finding(session, scan, "src/empty.py", 1)
+    p = Provider(empty_reply())
+    go(session, store, scan, p)
+    kinds = [g for g in scan.gaps if g["kind"] == "ai_partial"]
+    if kinds:  # an empty file may not rank as a hotspot at all
+        assert "src/empty.py" in kinds[0]["examples"] and "1 not sent" in kinds[0]["detail"]

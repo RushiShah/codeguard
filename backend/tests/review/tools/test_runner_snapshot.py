@@ -1,3 +1,5 @@
+"""run_tools_on_snapshot: tools run on a bare snapshot (no revision), validated findings."""
+import pytest
 import sqlalchemy as sa
 
 from app.config import Settings
@@ -107,10 +109,8 @@ def test_standards_dir_removed_when_run_raises_other(session, store, ctx, tmp_pa
     monkeypatch.setattr(runner_mod, "_write_standards", lambda *a, **k: made)
     monkeypatch.setattr(runner_mod, "_standards_args", lambda adapter: ("--config", "/standards"))
     run = FakeRun(results={"img/fake:1": RuntimeError("x")})
-    try:
+    with pytest.raises(RuntimeError):
         go(session, store, ctx, [FakeAdapter()], run=run)
-    except RuntimeError:
-        pass
     assert not made.exists()
 
 
@@ -129,3 +129,27 @@ def test_nothing_written_to_tables(session, store, ctx):
     go(session, store, ctx, [a])
     assert session.scalar(sa.select(sa.func.count()).select_from(Finding)) == 0
     assert session.scalar(sa.select(sa.func.count()).select_from(ToolRun)) == 0
+
+
+def test_real_write_standards_path_through_snapshot_run(session, store, ctx, tmp_path):
+    from tests.review.test_standards_pipeline import STD_ARGS, StdAdapter, mk_rule, settings
+
+    proj, _ = ctx
+    mk_rule(session, proj, "no-print")
+    seen = {}
+
+    def on_call(spec):
+        d = spec.standards_dir
+        assert d is not None and d.is_dir()
+        seen["dir"] = d
+        seen["files"] = sorted(p.name for p in d.iterdir())
+
+    run = FakeRun(on_call=on_call)
+    snapshot_id, project = snap(session, store, ctx)
+    run_tools_on_snapshot(
+        session, store, snapshot_id, project, settings(tmp_path),
+        adapters=[StdAdapter()], run=run,
+    )
+    assert seen["files"] == ["no-print.yml"]
+    assert run.specs[0].args == ["scan", *STD_ARGS, "/src"]
+    assert not seen["dir"].exists()  # removed after the run

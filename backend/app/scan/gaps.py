@@ -32,7 +32,7 @@ def compute_tool_gaps(
     if too_large:
         gaps.append(_gap(
             "file_too_large", len(too_large),
-            f"files over {SEMGREP_MAX_BYTES} bytes are skipped by the tools", too_large,
+            f"files over {SEMGREP_MAX_BYTES} bytes are skipped by Semgrep", too_large,
         ))
     binaries = sorted(p for p, _, binary in files if binary)
     if binaries:

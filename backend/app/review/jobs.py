@@ -68,7 +68,12 @@ def enqueue(
 
 def _fail_scan(session: Session, job: Job, error: str, now: datetime) -> None:
     """A stale scan job just failed in ``claim_next``: fail its unfinished scan with the
-    same fixed error."""
+    same fixed error.
+
+    Lock order here is job, then scan; the worker locks scan, then job. In a narrow
+    lease-expiry race the two can deadlock: Postgres aborts one side, and either outcome
+    leaves a consistent state (scan failed, or job retried).
+    """
     try:
         sid = uuid.UUID(str((job.payload or {}).get("scan_id")))
     except ValueError:

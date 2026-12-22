@@ -16,7 +16,7 @@ from .scan.test_tools_stage import make_scan
 
 def seed(sf, store):
     """A queued scan_tools job on a fresh scan (committed)."""
-    from app.models import Organization, Project
+    from app.models import Organization, Project, ScanToolRun
 
     with sf() as s:
         org = Organization(name="o")
@@ -35,10 +35,14 @@ def seed(sf, store):
 
 def fake_stage(monkeypatch, findings=()):
     monkeypatch.setitem(runner_mod.BUILTIN_ADAPTERS, "fake", FakeAdapter(findings=findings))
+    monkeypatch.setitem(  # the AI stage needs a complete secret scan
+        runner_mod.BUILTIN_ADAPTERS, "gitleaks",
+        FakeAdapter(name="gitleaks", image="img/gitleaks:1"),
+    )
 
     def stage(session, store, scan, settings):
         run_scan_tools(
-            session, store, scan, Settings(tools_enabled=["fake"]),
+            session, store, scan, Settings(tools_enabled=["gitleaks", "fake"]),
             run=lambda spec, st: ContainerResult("ok", 0, b"[]", 5),
         )
 
@@ -173,7 +177,7 @@ def use_provider(monkeypatch, reply=None, error=None, on_call=None):
 
 def seed_report(sf, store, status="running"):
     """A queued scan_report job on a scan whose tools stage has finished (committed)."""
-    from app.models import Organization, Project
+    from app.models import Organization, Project, ScanToolRun
 
     with sf() as s:
         org = Organization(name="o")
@@ -184,6 +188,10 @@ def seed_report(sf, store, status="running"):
         s.flush()
         scan = make_scan(s, store, (proj, None))
         scan.status = status
+        s.add(ScanToolRun(  # a complete secret scan, as the tools stage would have stored
+            organization_id=org.id, scan_id=scan.id, tool="gitleaks", status="ok",
+            version=None, duration_ms=1, findings_total=0, findings_stored=0, error=None,
+        ))
         enqueue(s, "scan_report", str(scan.id), {"scan_id": str(scan.id)}, run_after=past())
         sid = scan.id
         s.commit()
