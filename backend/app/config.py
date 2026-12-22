@@ -66,6 +66,11 @@ class Settings(BaseSettings):
     # A review holds at most 50 inline comments; GitHub caps a comment body at 65,536.
     post_max_inline: int = Field(20, ge=1, le=50)
     summary_max_chars: int = Field(60000, ge=1000, le=65000)
+    # Whole-codebase scan (Plan 4).
+    scan_max_findings_per_tool: int = 2000
+    scan_top_findings: int = 20
+    scan_ai_max_files: int = 15
+    scan_ai_max_file_chars: int = 12_000
     # Accepted Host header values (DNS-rebinding defense). Env ALLOWED_HOSTS is a JSON list.
     allowed_hosts: list[str] = ["127.0.0.1", "localhost"]
     # Serve /docs, /redoc and /openapi.json only when true.

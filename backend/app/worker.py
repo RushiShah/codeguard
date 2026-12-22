@@ -35,7 +35,7 @@ from app.ingestion.github_source import (
     fetch_repo,
 )
 from app.ingestion.store import LocalSnapshotStore, SnapshotStore
-from app.models import Job, Project, PullRequest, PullRequestRevision
+from app.models import Job, Project, PullRequest, PullRequestRevision, Scan
 from app.review.analyze import analyze_revision
 from app.review.github_api import (
     GitHubApi,
@@ -43,11 +43,13 @@ from app.review.github_api import (
     GitHubRejected,
 )
 from app.review.ingest import ingest_revision
-from app.review.jobs import claim_next, complete, enqueue, fail
+from app.review.jobs import SCAN_KINDS, claim_next, complete, enqueue, fail
 from app.review.poller import poll_project
 from app.review.post.poster import REFUSAL_MESSAGES, PostRefused, post_review
 from app.review.reviewer import missing_review_inputs, review_revision
 from app.review.tools.runner import run_tools
+from app.scan.ai import run_scan_ai
+from app.scan.tools_stage import run_scan_tools
 from app.standards.suggest import SuggestFailed, suggest_standards
 
 log = logging.getLogger(__name__)
@@ -375,6 +377,40 @@ def _handle_suggest(session, claim, store, make_api, fetcher, token, settings):
     return None  # creates no snapshot
 
 
+def _handle_scan_tools(session, claim, store, make_api, fetcher, token, settings):
+    """Run the tools stage of a codebase scan, then queue its report job in the same
+    transaction. A missing scan, or one that is no longer queued/running or whose project,
+    snapshot and organization do not match, is skipped (run_scan_tools). Re-running is safe
+    (it replaces the scan's rows), so a lost lease may re-claim it. Uses no GitHub API.
+    run_scan_tools is looked up at call time (tests replace it)."""
+    sid = _strict_uuid(claim.payload.get("scan_id"))
+    # Like _handle_tools: the read transaction stays open with no row lock while the
+    # containers run; run_scan_tools locks the scan only for its final short write.
+    scan = session.get(Scan, sid)
+    if scan is None:
+        return None
+    run_scan_tools(session, store, scan, settings)
+    if scan.status == "running":
+        enqueue(session, "scan_report", str(scan.id), {"scan_id": str(scan.id)})
+    return None  # creates no snapshot
+
+
+def _handle_scan_report(session, claim, store, make_api, fetcher, token, settings):
+    """Hotspots, the bounded AI pass and the end of a codebase scan (run_scan_ai). A
+    missing scan, or one that is not ``running``, is skipped. Uses no GitHub API. Not
+    re-claimed after a lost lease (NO_RECLAIM_KINDS): a re-run would repeat the paid AI
+    call. Every failure is final and fails the scan (_classify_scan_report,
+    _record_failure). The scan row is not locked while the provider runs: run_scan_ai
+    locks it only for its final short write. run_scan_ai is looked up at call time (tests
+    replace it)."""
+    sid = _strict_uuid(claim.payload.get("scan_id"))
+    scan = session.get(Scan, sid)
+    if scan is None or scan.status != "running":
+        return None
+    run_scan_ai(session, store, scan, settings)
+    return None  # creates no snapshot
+
+
 _HANDLERS = {
     "poll_project": _handle_poll,
     "ingest_revision": _handle_ingest,
@@ -383,6 +419,8 @@ _HANDLERS = {
     "review_revision": _handle_review,
     "post_review": _handle_post,
     "suggest_standards": _handle_suggest,
+    "scan_tools": _handle_scan_tools,
+    "scan_report": _handle_scan_report,
 }
 
 
@@ -422,6 +460,25 @@ def _classify_suggest(exc: Exception) -> tuple[str, str, bool] | None:
     return "internal error", "", True
 
 
+def _classify_scan(exc: Exception) -> tuple[str, str, bool] | None:
+    """The scan_tools job's own classification (None: fall back to _classify). A bad
+    payload can never succeed, so it is final; other errors retry (re-running is safe)."""
+    if isinstance(exc, _BadPayload):
+        return "bad payload", "", True
+    return None
+
+
+def _classify_scan_report(exc: Exception) -> tuple[str, str, bool] | None:
+    """The scan_report job's own classification (None: fall back to _classify). Every
+    failure except a missing token is final: it may come after the paid AI call (e.g. a
+    database error at the commit), and a retry would make it again."""
+    if isinstance(exc, _BadPayload):
+        return "bad payload", "", True
+    if isinstance(exc, _TokenNotConfigured):
+        return None  # the shared classification (already final)
+    return "internal error", "", True
+
+
 def _classify(exc: Exception, kind: str | None = None) -> tuple[str, str, bool]:
     """Return (job error, revision error, final) using fixed strings only."""
     if kind == "post_review":
@@ -430,6 +487,14 @@ def _classify(exc: Exception, kind: str | None = None) -> tuple[str, str, bool]:
             return post
     if kind == "suggest_standards":
         own = _classify_suggest(exc)
+        if own is not None:
+            return own
+    if kind == "scan_tools":
+        own = _classify_scan(exc)
+        if own is not None:
+            return own
+    if kind == "scan_report":
+        own = _classify_scan_report(exc)
         if own is not None:
             return own
     if isinstance(exc, GitHubAuthError):
@@ -514,6 +579,13 @@ def _record_failure(
                     revision.status = "failed"
                     revision.error = revision_error
                     revision.snapshot_id = None
+            if job.status == "failed" and claim.kind in SCAN_KINDS:
+                sid = _uuid(claim.payload.get("scan_id"))
+                scan = session.get(Scan, sid, with_for_update=True) if sid else None
+                if scan is not None and scan.status in ("queued", "running"):
+                    scan.status = "failed"
+                    scan.error = job_error[:255]
+                    scan.finished_at = now or _utcnow()
             if job.status == "failed" and claim.kind == "poll_project":
                 _back_off_poll(session, claim, exc, now or _utcnow())
             session.commit()

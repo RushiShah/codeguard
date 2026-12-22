@@ -2,7 +2,12 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const navigate = vi.fn();
-vi.mock("@/lib/nav", () => ({ navigate: (u: string) => navigate(u) }));
+let pathname = "/";
+vi.mock("next/navigation", () => ({ usePathname: () => pathname, useRouter: () => ({ push: vi.fn() }) }));
+vi.mock("@/lib/nav", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/nav")>("@/lib/nav");
+  return { ...actual, navigate: (u: string) => navigate(u) };
+});
 
 import { Badge } from "@/components/Badge";
 import { ErrorBox } from "@/components/ErrorBox";
@@ -46,7 +51,10 @@ describe("ErrorBox", () => {
 });
 
 describe("Shell", () => {
-  beforeEach(() => navigate.mockReset());
+  beforeEach(() => {
+    navigate.mockReset();
+    pathname = "/";
+  });
   afterEach(() => vi.unstubAllGlobals());
 
   it("has nav links and children", () => {
@@ -55,6 +63,16 @@ describe("Shell", () => {
     expect(screen.getByRole("link", { name: "Projects" })).toHaveAttribute("href", "/projects");
     expect(screen.getByRole("link", { name: "Standards" })).toHaveAttribute("href", "/standards");
     expect(screen.getByText("content")).toBeInTheDocument();
+  });
+
+  it("shows a Scans link, marked current on /scans paths only", () => {
+    pathname = "/scans/abc";
+    render(<Shell>x</Shell>);
+    const scans = screen.getByRole("link", { name: "Scans" });
+    expect(scans).toHaveAttribute("href", "/scans");
+    expect(scans).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "Inbox" })).not.toHaveAttribute("aria-current");
+    expect(screen.getByRole("link", { name: "Projects" })).not.toHaveAttribute("aria-current");
   });
 
   it("sign out posts logout with csrf header then navigates to /login", async () => {

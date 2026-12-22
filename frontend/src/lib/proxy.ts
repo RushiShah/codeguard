@@ -10,6 +10,7 @@ export const ALLOWED_ROOTS: ReadonlySet<string> = new Set([
   "revisions",
   "standards",
   "snapshots",
+  "scans",
   "inbox",
   "auth",
 ]);
@@ -167,3 +168,24 @@ export function isTimeoutError(err: unknown): boolean {
 }
 
 export const BACKEND_TIMEOUT_MS = 15_000;
+
+/** Archive/clone uploads can take minutes; everything else keeps the short timeout. */
+export const SNAPSHOT_TIMEOUT_MS = 300_000;
+const SNAPSHOT_POST_RE = /^projects\/[A-Za-z0-9._~-]+\/snapshots\/(?:zip|github)$/;
+
+/** Backend timeout (ms) for a validated proxy path and HTTP method. */
+export function proxyTimeoutMs(path: string, method: string): number {
+  return method.toUpperCase() === "POST" && SNAPSHOT_POST_RE.test(path)
+    ? SNAPSHOT_TIMEOUT_MS
+    : BACKEND_TIMEOUT_MS;
+}
+
+const CONTENT_LENGTH_RE = /^\d{1,12}$/;
+
+/**
+ * The inbound content-length to forward with a request body (the backend's upload
+ * size gate rejects chunked bodies), or null unless it is a plain digit string.
+ */
+export function forwardContentLength(value: string | null): string | null {
+  return value !== null && CONTENT_LENGTH_RE.test(value) ? value : null;
+}

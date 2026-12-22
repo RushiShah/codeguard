@@ -9,6 +9,7 @@ from app.api.inbox import router as inbox_router
 from app.api.projects import UPLOAD_OVERHEAD
 from app.api.projects import router as projects_router
 from app.api.pulls import router as pulls_router
+from app.api.scans import router as scans_router
 from app.api.standards import router as standards_router
 from app.auth import AuthError, authenticate
 from app.auth import router as auth_router
@@ -101,6 +102,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(pulls_router)
     app.include_router(standards_router)
     app.include_router(inbox_router)
+    app.include_router(scans_router)
 
     @app.get("/health")
     def health() -> dict[str, str]:

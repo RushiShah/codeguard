@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { COOKIE_NAME, backendUrl } from "@/lib/config";
-import { BACKEND_TIMEOUT_MS, buildTarget, csrfOk, isTimeoutError, validateProxyPath } from "@/lib/proxy";
+import { buildTarget, csrfOk, forwardContentLength, isTimeoutError, proxyTimeoutMs, validateProxyPath } from "@/lib/proxy";
 import { SECURITY_HEADERS, clearSessionCookie, configuredHosts, json, requestOrigin } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
@@ -40,9 +40,13 @@ async function handle(req: NextRequest, ctx: Ctx): Promise<NextResponse> {
     headers,
     cache: "no-store",
     redirect: "manual",
-    signal: AbortSignal.timeout(BACKEND_TIMEOUT_MS),
+    signal: AbortSignal.timeout(proxyTimeoutMs(path, method)),
   };
   if (hasBody) {
+    // The backend's upload gate needs a length (it rejects chunked bodies). Only a plain
+    // digit string is forwarded; transfer-encoding never is.
+    const length = forwardContentLength(req.headers.get("content-length"));
+    if (length !== null) headers.set("content-length", length);
     init.body = req.body; // streamed, not buffered
     init.duplex = "half";
   }

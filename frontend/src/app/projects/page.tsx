@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { ErrorBox } from "@/components/ErrorBox";
 import { ProjectForm } from "@/components/ProjectForm";
+import { SnapshotPanel } from "@/components/SnapshotPanel";
 import { api } from "@/lib/api";
 import { useApi } from "@/lib/useApi";
 import type { Project } from "@/lib/types";
@@ -116,6 +117,7 @@ export default function ProjectsPage() {
                 <Link href={`/standards?project=${p.id}`} aria-label={`Standards: ${p.name}`}>
                   Standards
                 </Link>
+                <SnapshotPanel project={p} />
               </li>
             );
           })}

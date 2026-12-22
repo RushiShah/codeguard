@@ -15,4 +15,9 @@ describe("next.config", () => {
   it("disables the image optimizer so it cannot bypass the Host check", () => {
     expect(nextConfig.images?.unoptimized).toBe(true);
   });
+
+  it("buffers request bodies for middleware past the 200 MB zip limit", () => {
+    const limit = nextConfig.experimental?.middlewareClientMaxBodySize;
+    expect(limit).toBe("210mb");
+  });
 });

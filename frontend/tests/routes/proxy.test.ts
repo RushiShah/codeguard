@@ -67,6 +67,36 @@ describe("backend proxy", () => {
     expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 
+  describe("content-length forwarding", () => {
+    const post = (headers: Record<string, string>) =>
+      POST(req("POST", `projects/${"a".repeat(8)}/snapshots/zip`, { headers: { "x-cg-csrf": "1", ...headers }, body: "payload" }), ctx(["projects", "a".repeat(8), "snapshots", "zip"]));
+
+    it("forwards a digits-only content-length with the bearer token", async () => {
+      fetchMock.mockResolvedValue(jsonRes(201, {}));
+      await post({ "content-length": "7", "content-type": "application/zip" });
+      const sent = new Headers(fetchMock.mock.calls[0][1].headers);
+      expect(sent.get("content-length")).toBe("7");
+      expect(sent.get("authorization")).toBe("Bearer TOKEN123");
+    });
+    it("forwards none when the request has none, and never transfer-encoding", async () => {
+      fetchMock.mockResolvedValue(jsonRes(201, {}));
+      await post({ "transfer-encoding": "chunked" });
+      const sent = new Headers(fetchMock.mock.calls[0][1].headers);
+      expect(sent.get("content-length")).toBeNull();
+      expect(sent.get("transfer-encoding")).toBeNull();
+    });
+    it("drops a malformed content-length", async () => {
+      fetchMock.mockResolvedValue(jsonRes(201, {}));
+      await post({ "content-length": "7, 8" });
+      expect(new Headers(fetchMock.mock.calls[0][1].headers).get("content-length")).toBeNull();
+    });
+    it("never forwards one on GET", async () => {
+      fetchMock.mockResolvedValue(jsonRes(200, []));
+      await GET(req("GET", "projects", { headers: { "content-length": "5" } }), ctx(["projects"]));
+      expect(new Headers(fetchMock.mock.calls[0][1].headers).get("content-length")).toBeNull();
+    });
+  });
+
   it("streams a POST body with content-type", async () => {
     fetchMock.mockResolvedValue(jsonRes(201, { ok: 1 }));
     const r = req("POST", "projects", {

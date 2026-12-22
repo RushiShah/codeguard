@@ -576,7 +576,7 @@ def test_autouse_provider_guard_is_active():
 
 # --- fix round 1 -----------------------------------------------------------------------
 
-from app.review.reviewer import _guidance_rules  # noqa: E402
+from app.review.reviewer import guidance_rules  # noqa: E402
 from app.standards import service as standards_service  # noqa: E402
 from app.standards.packs import PACKS  # noqa: E402
 from app.standards.rules import SUGGESTION_EVIDENCE_SEPARATOR  # noqa: E402
@@ -732,7 +732,7 @@ def test_review_prompt_never_gets_the_evidence_line(session, store):
     set_suggestion_status(session, row, accept=True, now=NOW)
     plain = "Do it.\n\nEvidence: owner wrote this"
     mk_rule(session, org.id, p, key="custom-one", guidance=plain)
-    got = {g.key: g.guidance for g in _guidance_rules(session, p, SETTINGS)}
+    got = {g.key: g.guidance for g in guidance_rules(session, p, SETTINGS)}
     assert got["use-type-hints"] == "Annotate function parameters and return values."
     assert got["custom-one"] == plain  # only suggested rows are stripped
 
