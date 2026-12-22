@@ -1,5 +1,8 @@
 """Run the deterministic analysis tools for one pull request revision and store findings.
 
+``run_tools_on_snapshot`` shares the same load/run/validate/redact core for a bare
+snapshot (whole-codebase scans) and returns the findings without storing anything.
+
 ``run_tools`` flushes but never commits (the caller owns the transaction). Everything it
 needs from the database is loaded first; the (long) container runs hold no row lock; the
 results are then written in one savepoint that replaces this revision's ``ToolRun`` and
@@ -27,6 +30,7 @@ import hashlib
 import logging
 import shutil
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -419,6 +423,89 @@ def _add_lines(lines: SecretLines, path: str, start: int, end: int) -> None:
     lines.setdefault(path, set()).update(range(start, end + 1))
 
 
+@dataclass(frozen=True)
+class SnapshotFinding:
+    finding: ToolFinding  # validated, bounded, snippet already redacted
+    fingerprint: str
+
+
+@dataclass(frozen=True)
+class SnapshotToolResult:
+    tool: str
+    status: str  # ok|unavailable|timeout|failed|output_too_large
+    duration_ms: int
+    error: str | None  # fixed strings only (same notes as ToolRun.error)
+    findings_total: int  # after dedupe, before the cap
+    findings: list[SnapshotFinding]
+    scan_gaps: int | None  # files not fully scanned (None: unknown, or the run did not finish)
+
+
+def _run_snapshot_core(
+    session: Session,
+    store: SnapshotStore,
+    snapshot_id: uuid.UUID,
+    selected: list[ToolAdapter],
+    names: list[str],
+    settings: Settings,
+    run: Callable[[ContainerSpec, Settings], ContainerResult],
+    started: float,
+    clock: Callable[[], float],
+    get_project: Callable[[], Project | None],
+) -> tuple[list[tuple[_Outcome, list[ToolFinding] | None]], _Files]:
+    """Load the snapshot's file list, prepare the sandbox inputs and run every tool.
+
+    Shared by pull request revisions and whole-codebase scans. Holds no row lock across
+    the container runs; the standards directory is always removed."""
+    # Load everything first: no lock is held across the container runs.
+    snapshot_files = session.execute(
+        select(SnapshotFile.path, SnapshotFile.is_binary).where(
+            SnapshotFile.snapshot_id == snapshot_id
+        )
+    ).all()
+    # Mask paths match stored names by NFC + casefold: on a case-insensitive host
+    # filesystem (Docker Desktop bind mounts) a tool opening ".gitleaksignore" gets a
+    # stored ".GitLeaksIgnore", so every matching stored name is masked, plus the
+    # declared name itself when the host resolves it (see the mask loop below).
+    paths_by_key: dict[str, list[str]] = {}
+    for path in sorted(path for path, _ in snapshot_files):
+        paths_by_key.setdefault(path_key(path), []).append(path)
+    text_paths = {path for path, is_binary in snapshot_files if not is_binary}
+    binary_paths = {path for path, is_binary in snapshot_files if is_binary}
+    files = _Files(store, snapshot_id, text_paths, binary_paths)
+
+    src_dir: Path | None
+    try:
+        src_dir = store.path_for(snapshot_id)  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        src_dir = None
+    rules_dir = resolve_rules_dir(settings)
+
+    # Owner standards: written once per run, after the data load and before the first
+    # container, and always removed afterwards.
+    standards_dir: Path | None = None
+    standards_missing = False
+    if src_dir is not None and settings.standards_enabled and any(
+        _standards_args(a) for a in selected
+    ):
+        try:
+            standards_dir = _write_standards(
+                session, store, get_project(), snapshot_id, settings
+            )
+        except (OSError, ValueError) as exc:
+            # Type name only: the message can carry paths.
+            log.warning("tools: standards rules not prepared (%s)", type(exc).__name__)
+            standards_missing = True
+    try:
+        runs = _run_all(
+            selected, names, settings, src_dir, rules_dir, paths_by_key, standards_dir,
+            standards_missing, started, clock, run,
+        )
+    finally:
+        if standards_dir is not None:
+            _remove_standards(standards_dir)
+    return runs, files
+
+
 def run_tools(
     session: Session,
     store: SnapshotStore,
@@ -436,21 +523,6 @@ def run_tools(
     started = clock()
     names = [bounded(a.name, _TOOL_MAX) for a in selected]
 
-    # Load everything first: no lock is held across the container runs.
-    snapshot_files = session.execute(
-        select(SnapshotFile.path, SnapshotFile.is_binary).where(
-            SnapshotFile.snapshot_id == snapshot_id
-        )
-    ).all()
-    # Mask paths match stored names by NFC + casefold: on a case-insensitive host
-    # filesystem (Docker Desktop bind mounts) a tool opening ".gitleaksignore" gets a
-    # stored ".GitLeaksIgnore", so every matching stored name is masked, plus the
-    # declared name itself when the host resolves it (see the mask loop below).
-    paths_by_key: dict[str, list[str]] = {}
-    for path in sorted(path for path, _ in snapshot_files):
-        paths_by_key.setdefault(path_key(path), []).append(path)
-    text_paths = {path for path, is_binary in snapshot_files if not is_binary}
-    binary_paths = {path for path, is_binary in snapshot_files if is_binary}
     ranges: dict[str, list[tuple[int, int]]] = {}
     for path, changed in session.execute(
         select(PullRequestFile.path, PullRequestFile.changed_ranges).where(
@@ -458,7 +530,6 @@ def run_tools(
         )
     ):
         ranges[path] = _ranges(changed)
-    files = _Files(store, snapshot_id, text_paths, binary_paths)
 
     # Lines holding a secret: every stored secret-tool row of this revision (loaded before
     # the delete, even for a secret tool being re-run, so a re-run that fails keeps the
@@ -472,35 +543,62 @@ def run_tools(
     ):
         _add_lines(secret_lines, path, start, max(end, start))
 
-    src_dir: Path | None
-    try:
-        src_dir = store.path_for(snapshot_id)  # type: ignore[attr-defined]
-    except (AttributeError, OSError):
-        src_dir = None
-    rules_dir = resolve_rules_dir(settings)
+    def revision_project() -> Project | None:
+        pr = session.get(PullRequest, revision.pull_request_id)
+        project = session.get(Project, pr.project_id) if pr is not None else None
+        if project is None or project.organization_id != revision.organization_id:
+            return None
+        return project
 
-    # Owner standards: written once per run, after the data load and before the first
-    # container, and always removed afterwards.
-    standards_dir: Path | None = None
-    standards_missing = False
-    if src_dir is not None and settings.standards_enabled and any(
-        _standards_args(a) for a in selected
-    ):
-        try:
-            standards_dir = _write_standards(session, store, revision, settings)
-        except (OSError, ValueError) as exc:
-            # Type name only: the message can carry paths.
-            log.warning("tools: standards rules not prepared (%s)", type(exc).__name__)
-            standards_missing = True
-    try:
-        runs = _run_all(
-            selected, names, settings, src_dir, rules_dir, paths_by_key, standards_dir,
-            standards_missing, started, clock, run,
-        )
-    finally:
-        if standards_dir is not None:
-            _remove_standards(standards_dir)
+    runs, files = _run_snapshot_core(
+        session, store, snapshot_id, selected, names, settings, run, started, clock,
+        revision_project,
+    )
     _store(session, revision, names, runs, files, ranges, secret_lines, settings)
+
+
+def run_tools_on_snapshot(
+    session: Session,
+    store: SnapshotStore,
+    snapshot_id: uuid.UUID,
+    project: Project,
+    settings: Settings,
+    *,
+    max_findings_per_tool: int | None = None,
+    adapters: Sequence[ToolAdapter] | None = None,
+    run: Callable[[ContainerSpec, Settings], ContainerResult] = run_container,
+    clock: Callable[[], float] = time.monotonic,
+) -> list[SnapshotToolResult]:
+    """Run the tools on a bare snapshot and return validated findings; stores nothing.
+
+    No changed ranges (every finding has ``in_diff`` False, so the cap keeps the highest
+    severity first, then path order). Secret lines come only from this run's secret-tool
+    findings. The caller owns persistence and the transaction."""
+    selected = list(_select_adapters(settings) if adapters is None else adapters)
+    started = clock()
+    names = [bounded(a.name, _TOOL_MAX) for a in selected]
+    cap = max_findings_per_tool or settings.max_findings_per_tool
+    runs, files = _run_snapshot_core(
+        session, store, snapshot_id, selected, names, settings, run, started, clock,
+        lambda: project,
+    )
+    outcomes = _settle(runs, files, {}, {}, cap, lambda o: log.info(
+        "tools: snapshot %s tool=%s status=%s duration_ms=%d findings_total=%d "
+        "findings_kept=%d",
+        snapshot_id, o.tool, o.status, o.duration_ms, o.findings_total, len(o.findings),
+    ))
+    return [
+        SnapshotToolResult(
+            tool=o.tool,
+            status=o.status,
+            duration_ms=o.duration_ms,
+            error=o.error,
+            findings_total=o.findings_total,
+            findings=[SnapshotFinding(s.finding, s.fingerprint) for s in o.findings],
+            scan_gaps=o.scan_gaps if o.status == "ok" else None,
+        )
+        for o in outcomes
+    ]
 
 
 def _standards_args(adapter: ToolAdapter) -> tuple[str, ...]:
@@ -525,25 +623,27 @@ def _overlaps(a: Path, b: Path) -> bool:
 
 
 def _write_standards(
-    session: Session, store: SnapshotStore, revision: PullRequestRevision, settings: Settings
+    session: Session,
+    store: SnapshotStore,
+    project: Project | None,
+    snapshot_id: uuid.UUID,
+    settings: Settings,
 ) -> Path | None:
     """This run's standards directory, or None when there is nothing to apply. ValueError
     for an unusable ``standards_tmp_dir``: one inside the snapshot store, or overlapping the
     bundled rules directory (the same, a parent or a child of it).
 
-    The ecosystem filter uses the revision's own snapshot (the PR head being scanned)."""
+    The ecosystem filter uses ``snapshot_id`` (the snapshot being scanned)."""
     parent = resolve_standards_tmp_dir(settings).resolve()
     store_root = getattr(store, "root", None)
     if isinstance(store_root, Path) and _inside(parent, store_root.resolve()):
         raise ValueError("standards_tmp_dir overlaps the snapshot store")
     if _overlaps(parent, resolve_rules_dir(settings).resolve()):
         raise ValueError("standards_tmp_dir overlaps the rules directory")
-    pr = session.get(PullRequest, revision.pull_request_id)
-    project = session.get(Project, pr.project_id) if pr is not None else None
-    if project is None or project.organization_id != revision.organization_id:
+    if project is None:
         return None
     return write_standards_dir(
-        session, project, parent, settings=settings, snapshot_id=revision.snapshot_id
+        session, project, parent, settings=settings, snapshot_id=snapshot_id
     )
 
 
@@ -613,16 +713,15 @@ def _run_all(
     return runs
 
 
-def _store(
-    session: Session,
-    revision: PullRequestRevision,
-    names: list[str],
+def _settle(
     runs: list[tuple[_Outcome, list[ToolFinding] | None]],
     files: _Files,
     ranges: dict[str, list[tuple[int, int]]],
     secret_lines: SecretLines,
-    settings: Settings,
-) -> None:
+    cap: int,
+    on_outcome: Callable[[_Outcome], None],
+) -> list[_Outcome]:
+    """Validate, redact, dedupe and cap every run's findings (no database access)."""
     # Every validated secret finding counts, including ones the cap or dedupe drops later.
     for outcome, parsed in runs:
         for raw in parsed or ():
@@ -635,19 +734,34 @@ def _store(
     for outcome, parsed in runs:
         if parsed is not None:
             outcome.findings, outcome.findings_total, outcome.unreadable = _collect(
-                outcome.tool, parsed, files, ranges, secret_lines,
-                settings.max_findings_per_tool,
+                outcome.tool, parsed, files, ranges, secret_lines, cap,
             )
             outcome.error = _ok_error(outcome)
         outcomes.append(outcome)
+        on_outcome(outcome)
+    return outcomes
+
+
+def _store(
+    session: Session,
+    revision: PullRequestRevision,
+    names: list[str],
+    runs: list[tuple[_Outcome, list[ToolFinding] | None]],
+    files: _Files,
+    ranges: dict[str, list[tuple[int, int]]],
+    secret_lines: SecretLines,
+    settings: Settings,
+) -> None:
+    outcomes = _settle(
+        runs, files, ranges, secret_lines, settings.max_findings_per_tool,
         # Counts and fixed strings only: no repository text, no stderr, no token.
-        log.info(
+        lambda outcome: log.info(
             "tools: revision %s tool=%s status=%s duration_ms=%d findings_total=%d "
             "findings_stored=%d",
             revision.id, outcome.tool, outcome.status, outcome.duration_ms,
             outcome.findings_total, len(outcome.findings),
-        )
-
+        ),
+    )
     if not outcomes:
         return
     nested = session.begin_nested()
