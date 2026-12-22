@@ -10,6 +10,7 @@ vi.mock("@/lib/api", async () => {
     ...actual,
     api: {
       pull: vi.fn(), review: vi.fn(), analysis: vi.fn(), findings: vi.fn(), files: vi.fn(), toolRuns: vi.fn(),
+      draft: vi.fn(), saveDraft: vi.fn(), preview: vi.fn(), approve: vi.fn(), posted: vi.fn(),
     },
   };
 });
@@ -70,6 +71,12 @@ describe("review page", () => {
     m(api.toolRuns).mockResolvedValue([
       { tool: "semgrep", status: "done", duration_ms: 10, findings_total: 0, findings_stored: 0, error: null },
     ]);
+    m(api.draft).mockResolvedValue({ body: "Draft", is_default: true, updated_at: null });
+    m(api.preview).mockResolvedValue({
+      summary_body: "Summary", inline: [], preview_hash: "a".repeat(64), write_enabled: false,
+      head_sha: "abcdef1234567", warnings: [],
+    });
+    m(api.posted).mockResolvedValue({ summary: null, inline: [], last_job: null });
   });
 
   it("header renders PR, recommendation with reasons, risk with reasons", async () => {

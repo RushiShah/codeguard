@@ -2,9 +2,12 @@
 
 import { useState, type ReactNode } from "react";
 import { Badge } from "./Badge";
+import { DraftPanel } from "./DraftPanel";
 import { ErrorBox } from "./ErrorBox";
 import { FilesList } from "./FilesList";
 import { Findings } from "./Findings";
+import { PostedStatus } from "./PostedStatus";
+import { PreviewPanel } from "./PreviewPanel";
 import { ReviewHeader } from "./ReviewHeader";
 import { api } from "@/lib/api";
 import type { PullDetail, Revision, ToolRun } from "@/lib/types";
@@ -35,6 +38,29 @@ function ToolRuns({ runs }: { runs: ToolRun[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+/** Draft editor, exact preview with Approve, and posting status for one revision. */
+function Posting({ revisionId }: { revisionId: string }) {
+  const [dirty, setDirty] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [pollKey, setPollKey] = useState(0);
+  return (
+    <>
+      <DraftPanel
+        revisionId={revisionId}
+        onDirtyChange={setDirty}
+        onSaved={() => setRefreshKey((k) => k + 1)}
+      />
+      <PreviewPanel
+        revisionId={revisionId}
+        refreshKey={refreshKey}
+        dirty={dirty}
+        onApproved={() => setPollKey((k) => k + 1)}
+      />
+      <PostedStatus revisionId={revisionId} pollKey={pollKey} />
+    </>
   );
 }
 
@@ -95,9 +121,12 @@ function RevisionView({
         </p>
       )}
 
-      {/* Task 8 mounts DraftPanel / PreviewPanel / PostedStatus here. */}
       <section data-testid="posting-slot" className="posting-slot">
-        <p className="muted">Draft and posting controls will appear here.</p>
+        {review.data && !review.error ? (
+          <Posting revisionId={rid} />
+        ) : (
+          <p className="muted">Draft and posting controls appear once the review is generated.</p>
+        )}
       </section>
 
       <Findings revisionId={rid} />

@@ -112,3 +112,13 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .files-table .add { color: var(--sev-low); }
 .files-table .del { color: var(--sev-critical); }
 .tool-runs { list-style: none; padding: 0; }
+.draft-text { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; font-size: 0.85rem; padding: 0.4rem; }
+.draft-bar, .approve-bar { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin: 0.5rem 0; }
+.unsaved { color: var(--sev-medium); font-weight: 600; }
+.field-error { color: var(--sev-critical); margin: 0.25rem 0; }
+.preview-body { background: var(--bg); border: 1px solid var(--border); padding: 0.5rem; border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30rem; overflow: auto; }
+.inline-list, .posted-inline { list-style: none; padding: 0; }
+.inline-item { border-bottom: 1px solid var(--border); padding: 0.35rem 0; }
+.reason { font-size: 0.8rem; color: var(--muted); font-style: italic; }
+.confirm-box button { margin-top: 0.25rem; }
+.text-block { background: var(--bg); border: 1px solid var(--border); padding: 0.4rem; border-radius: 4px; font-size: 0.85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
