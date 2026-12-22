@@ -140,6 +140,52 @@ describe("POST /api/auth/login", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("rejects a declared body over 4096 bytes with 413", async () => {
+    const r = new NextRequest(`${ORIGIN}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cg-csrf": "1", "content-length": "5000" },
+      body: JSON.stringify({ password: "x".repeat(4980) }),
+    });
+    const res = await login(r);
+    expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({ detail: "Request too large" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects an undeclared (streamed) body over 4096 bytes with 413", async () => {
+    const big = JSON.stringify({ password: "y".repeat(10_000) });
+    const r = new NextRequest(`${ORIGIN}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cg-csrf": "1" },
+      body: new Blob([big]).stream(),
+      duplex: "half",
+    } as ConstructorParameters<typeof NextRequest>[1]);
+    const res = await login(r);
+    expect(res.status).toBe(413);
+    expect(await res.text()).not.toContain("yyyy");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a password longer than 1024 characters with 400", async () => {
+    const res = await login(loginReq({ password: "z".repeat(1025) }));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ detail: "Invalid request" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("accepts a 1024-character password", async () => {
+    fetchMock.mockResolvedValue(jsonRes(401, { detail: "Invalid credentials" }));
+    const res = await login(loginReq({ password: "z".repeat(1024) }));
+    expect(res.status).toBe(401);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("caps the cookie at 7 days for a far-future exp", async () => {
+    fetchMock.mockResolvedValue(jsonRes(200, { token: token(Math.floor(Date.now() / 1000) + 30 * 86400) }));
+    const res = await login(loginReq({ password: "pw" }));
+    expect(res.headers.get("set-cookie")).toMatch(/Max-Age=604800/i);
+  });
+
   it("rejects a non-string password", async () => {
     const res = await login(loginReq({ password: 123 }));
     expect(res.status).toBe(400);

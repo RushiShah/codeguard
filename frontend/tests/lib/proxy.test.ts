@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_ALLOWED_HOSTS,
+  allowedHosts,
   buildTarget,
   csrfOk,
   decodeJwtMaxAge,
+  hostAllowed,
   validateProxyPath,
 } from "@/lib/proxy";
 
@@ -45,6 +48,10 @@ describe("validateProxyPath", () => {
     [["projects", "a?b"]],
     [["projects", "a#b"]],
     [["projects", "a b"]],
+    [["\uFF0E\uFF0E"]],
+    [["projects", "\uFF0E\uFF0E", "x"]],
+    [["projects", "a\u2215b"]],
+    [["projects", "\u2024\u2024"]],
   ])("rejects %j", (segments) => {
     expect(validateProxyPath(segments)).toBeNull();
   });
@@ -77,6 +84,16 @@ describe("csrfOk", () => {
     ["POST", { "x-cg-csrf": "1", origin: "not a url" }, false],
   ] as const)("%s %j -> %s", (method, headers, expected) => {
     expect(csrfOk(method, h(headers), own)).toBe(expected);
+  });
+
+  it("requires the Origin host to be allow-listed", () => {
+    const headers = h({ "x-cg-csrf": "1", origin: "http://evil.test:3000" });
+    // Even if our own origin is the attacker's (DNS rebinding), the Origin host must be allowed.
+    expect(csrfOk("POST", headers, "http://evil.test:3000")).toBe(false);
+    expect(csrfOk("POST", headers, "http://evil.test:3000", ["evil.test"])).toBe(true);
+    const lan = h({ "x-cg-csrf": "1", origin: "http://dash.lan:3000" });
+    expect(csrfOk("POST", lan, "http://dash.lan:3000", ["dash.lan"])).toBe(true);
+    expect(csrfOk("POST", lan, "http://dash.lan:3000")).toBe(false);
   });
 
   it("matches a 127.0.0.1 Origin against Next's normalized localhost origin", () => {
@@ -125,9 +142,73 @@ describe("decodeJwtMaxAge", () => {
     ["no exp", tok({ sub: "admin" })],
     ["string exp", tok({ exp: "soon" })],
     ["past exp", tok({ exp: now - 10 })],
-    ["over 7 days", tok({ exp: now + 8 * 86400 })],
     ["non-object", `${b64({})}.${b64(42)}.x`],
   ])("falls back to 8h for %s", (_name, token) => {
     expect(decodeJwtMaxAge(token, now)).toBe(EIGHT_HOURS);
+  });
+
+  it("caps tokens expiring beyond 7 days at 7 days", () => {
+    expect(decodeJwtMaxAge(tok({ exp: now + 30 * 86400 }), now)).toBe(7 * 86400);
+    expect(decodeJwtMaxAge(tok({ exp: now + 7 * 86400 }), now)).toBe(7 * 86400);
+  });
+});
+
+describe("hostAllowed", () => {
+  it.each([
+    "localhost:3000",
+    "localhost",
+    "127.0.0.1",
+    "127.0.0.1:3000",
+    "[::1]:3000",
+    "[::1]",
+    "LOCALHOST",
+    "LocalHost:3000",
+  ])("allows %j by default", (host) => {
+    expect(hostAllowed(host, DEFAULT_ALLOWED_HOSTS)).toBe(true);
+  });
+
+  it.each([
+    "evil.test:3000",
+    "evil.test",
+    "localhost.evil.test",
+    "localhost.evil.test:3000",
+    "127.0.0.1.evil.test",
+    "127.0.0.2",
+    "",
+    " ",
+    "localhost@evil.test",
+    "evil.test@localhost",
+    "user:pw@localhost:3000",
+    "localhost:3000 ",
+    " localhost",
+    "local host",
+    "localhost:abc",
+    "localhost:3000:3000",
+    "localhost/x",
+    "localhost\\x",
+    "[::1",
+    "::1",
+    "localhost.",
+  ])("rejects %j", (host) => {
+    expect(hostAllowed(host, DEFAULT_ALLOWED_HOSTS)).toBe(false);
+  });
+
+  it("rejects a missing header", () => {
+    expect(hostAllowed(null, DEFAULT_ALLOWED_HOSTS)).toBe(false);
+  });
+
+  it("uses a custom list", () => {
+    expect(hostAllowed("dash.lan:3000", ["dash.lan"])).toBe(true);
+    expect(hostAllowed("localhost:3000", ["dash.lan"])).toBe(false);
+  });
+});
+
+describe("allowedHosts", () => {
+  it.each([undefined, "", " ", " , ,"])("defaults for %j", (env) => {
+    expect(allowedHosts(env)).toEqual(["localhost", "127.0.0.1", "[::1]"]);
+  });
+
+  it("parses a comma list, trimmed and lower-cased, ignoring empty entries", () => {
+    expect(allowedHosts(" Dash.LAN , ,localhost,")).toEqual(["dash.lan", "localhost"]);
   });
 });

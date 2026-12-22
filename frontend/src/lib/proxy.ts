@@ -37,16 +37,67 @@ export function validateProxyPath(segments: readonly string[]): string | null {
   return segments.join("/");
 }
 
+/** Host names the dashboard answers to when DASHBOARD_ALLOWED_HOSTS is unset. */
+export const DEFAULT_ALLOWED_HOSTS: readonly string[] = Object.freeze(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * Parse DASHBOARD_ALLOWED_HOSTS (comma-separated host names, no ports).
+ * Entries are trimmed and lower-cased; empty entries are ignored; an empty
+ * result means the default loopback list.
+ */
+export function allowedHosts(env: string | undefined): string[] {
+  const list = (env ?? "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter((h) => h.length > 0);
+  return list.length > 0 ? list : [...DEFAULT_ALLOWED_HOSTS];
+}
+
+/**
+ * Strict `host[:port]` grammar: a dotted DNS/IPv4 name or a bracketed IPv6
+ * literal, then an optional numeric port. No userinfo (`@`), paths, spaces,
+ * backslashes or trailing dots, so look-alikes cannot sneak through.
+ */
+const HOST_HEADER_RE = /^(\[[0-9a-f:.]+\]|[a-z0-9-]+(?:\.[a-z0-9-]+)*)(?::(\d{1,5}))?$/i;
+
+/** Lower-cased host name from a raw Host header value, or null if malformed. */
+function hostName(hostHeader: string | null): string | null {
+  if (hostHeader === null) return null;
+  const m = HOST_HEADER_RE.exec(hostHeader);
+  if (!m) return null;
+  if (m[2] !== undefined && Number(m[2]) > 65535) return null;
+  return m[1].toLowerCase();
+}
+
+/** True when the raw Host header names an allowed host (port ignored, case-insensitive). */
+export function hostAllowed(hostHeader: string | null, allowed: readonly string[]): boolean {
+  const name = hostName(hostHeader);
+  return name !== null && allowed.includes(name);
+}
+
 /**
  * CSRF check: GET/HEAD always pass; anything else needs `x-cg-csrf: 1` and,
- * when an Origin header is present, it must equal our own origin.
+ * when an Origin header is present, its host must be allowed and it must equal
+ * our own origin.
  */
-export function csrfOk(method: string, headers: Headers, ownOrigin: string): boolean {
+export function csrfOk(
+  method: string,
+  headers: Headers,
+  ownOrigin: string,
+  allowed: readonly string[] = DEFAULT_ALLOWED_HOSTS,
+): boolean {
   const m = method.toUpperCase();
   if (m === "GET" || m === "HEAD") return true;
   if (headers.get("x-cg-csrf") !== "1") return false;
   const origin = headers.get("origin");
   if (origin === null) return true;
+  let originHost: string;
+  try {
+    originHost = new URL(origin).host;
+  } catch {
+    return false;
+  }
+  if (!hostAllowed(originHost, allowed)) return false;
   const a = normalizeOrigin(origin);
   return a !== null && a === normalizeOrigin(ownOrigin);
 }
@@ -84,7 +135,7 @@ const MAX_MAX_AGE = 7 * 86400;
 /**
  * Cookie max-age (seconds) from the JWT `exp` claim. The token is NOT verified:
  * this only decides how long the browser keeps the cookie; the backend verifies.
- * Falls back to 8h when exp is absent, malformed, in the past or over 7 days away.
+ * Falls back to 8h when exp is absent, malformed or in the past; caps at 7 days.
  */
 export function decodeJwtMaxAge(token: string, nowSeconds: number = Math.floor(Date.now() / 1000)): number {
   try {
@@ -98,8 +149,8 @@ export function decodeJwtMaxAge(token: string, nowSeconds: number = Math.floor(D
     const exp = (claims as { exp?: unknown }).exp;
     if (typeof exp !== "number" || !Number.isFinite(exp)) return DEFAULT_MAX_AGE;
     const left = Math.floor(exp - nowSeconds);
-    if (left <= 0 || left > MAX_MAX_AGE) return DEFAULT_MAX_AGE;
-    return left;
+    if (left <= 0) return DEFAULT_MAX_AGE;
+    return Math.min(left, MAX_MAX_AGE);
   } catch {
     return DEFAULT_MAX_AGE;
   }

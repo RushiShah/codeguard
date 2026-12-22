@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { COOKIE_NAME, backendUrl } from "@/lib/config";
 import { BACKEND_TIMEOUT_MS, buildTarget, csrfOk, isTimeoutError, validateProxyPath } from "@/lib/proxy";
-import { clearSessionCookie, json } from "@/lib/session";
+import { SECURITY_HEADERS, clearSessionCookie, configuredHosts, json, requestOrigin } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
@@ -18,7 +18,7 @@ async function handle(req: NextRequest, ctx: Ctx): Promise<NextResponse> {
   if (path === null) return json({ detail: "Invalid path" }, 400);
 
   // 2. CSRF for state-changing methods.
-  if (!csrfOk(req.method, req.headers, req.nextUrl.origin)) {
+  if (!csrfOk(req.method, req.headers, requestOrigin(req), configuredHosts())) {
     return json({ detail: "CSRF check failed" }, 403);
   }
 
@@ -60,9 +60,10 @@ async function handle(req: NextRequest, ctx: Ctx): Promise<NextResponse> {
     return json({ detail: "Unexpected backend response" }, 502);
   }
 
-  const outHeaders = new Headers({ "cache-control": "no-store" });
-  const ct = res.headers.get("content-type");
-  if (ct !== null) outHeaders.set("content-type", ct);
+  // Only content-type is taken from the backend (never set-cookie,
+  // content-encoding, content-length, ...); the body was already decoded by fetch.
+  const outHeaders = new Headers(SECURITY_HEADERS);
+  outHeaders.set("content-type", res.headers.get("content-type") ?? "application/json");
 
   const body = NULL_BODY_STATUS.has(res.status) || method === "HEAD" ? null : res.body;
   if (body === null) await res.body?.cancel();

@@ -180,6 +180,64 @@ describe("backend proxy", () => {
     expect(await res.json()).toEqual({ detail: "Backend timed out" });
   });
 
+  it("always sets nosniff and a locked-down CSP", async () => {
+    fetchMock.mockResolvedValue(jsonRes(200, {}));
+    const res = await GET(req("GET", "inbox"), ctx(["inbox"]));
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("sets the security headers on proxy-generated errors too", async () => {
+    const res = await GET(req("GET", "x"), ctx(["admin"]));
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+  });
+
+  it("defaults content-type to application/json when the backend sends none", async () => {
+    const body = new Blob(['{"a":1}']).stream(); // stream body => no implicit content-type
+    fetchMock.mockResolvedValue(new Response(body, { status: 200 }));
+    const res = await GET(req("GET", "inbox"), ctx(["inbox"]));
+    expect(res.headers.get("content-type")).toBe("application/json");
+    expect(await res.json()).toEqual({ a: 1 });
+  });
+
+  it("drops content-encoding and other backend headers", async () => {
+    fetchMock.mockResolvedValue(
+      new Response("{}", {
+        status: 200,
+        headers: { "content-type": "application/json", "content-encoding": "gzip", "content-length": "999", server: "uvicorn" },
+      }),
+    );
+    const res = await GET(req("GET", "inbox"), ctx(["inbox"]));
+    expect(res.headers.get("content-encoding")).toBeNull();
+    expect(res.headers.get("content-length")).toBeNull();
+    expect(res.headers.get("server")).toBeNull();
+  });
+
+  it("accepts an Origin on a custom allowed host", async () => {
+    process.env.DASHBOARD_ALLOWED_HOSTS = "dash.lan";
+    try {
+      fetchMock.mockResolvedValue(jsonRes(200, {}));
+      const r = new NextRequest("http://dash.lan:3000/api/backend/projects", {
+        method: "POST",
+        headers: { host: "dash.lan:3000", origin: "http://dash.lan:3000", "x-cg-csrf": "1", cookie: "cg_token=T" },
+      });
+      expect((await POST(r, ctx(["projects"]))).status).toBe(200);
+    } finally {
+      delete process.env.DASHBOARD_ALLOWED_HOSTS;
+    }
+  });
+
+  it("rejects a rebinding Origin even when Host matches it", async () => {
+    const r = new NextRequest("http://evil.test:3000/api/backend/projects", {
+      method: "POST",
+      headers: { host: "evil.test:3000", origin: "http://evil.test:3000", "x-cg-csrf": "1", cookie: "cg_token=T" },
+    });
+    expect((await POST(r, ctx(["projects"]))).status).toBe(403);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("does not pass backend redirects to the browser", async () => {
     fetchMock.mockResolvedValue(new Response(null, { status: 307, headers: { location: "http://backend.test:8000/projects/" } }));
     const res = await GET(req("GET", "projects"), ctx(["projects"]));

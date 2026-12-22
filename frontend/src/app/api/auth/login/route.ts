@@ -1,25 +1,35 @@
 import type { NextRequest } from "next/server";
 import { backendUrl } from "@/lib/config";
 import { BACKEND_TIMEOUT_MS, csrfOk, decodeJwtMaxAge, isTimeoutError } from "@/lib/proxy";
-import { json, setSessionCookie } from "@/lib/session";
+import { BodyTooLarge, configuredHosts, json, readLimitedText, requestOrigin, setSessionCookie } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
 const NOT_CONFIGURED = "Authentication is not configured";
+const MAX_BODY_BYTES = 4096;
+const MAX_PASSWORD_CHARS = 1024;
 
 export async function POST(req: NextRequest) {
-  if (!csrfOk(req.method, req.headers, req.nextUrl.origin)) {
+  if (!csrfOk(req.method, req.headers, requestOrigin(req), configuredHosts())) {
     return json({ detail: "CSRF check failed" }, 403);
+  }
+
+  let text: string;
+  try {
+    text = await readLimitedText(req, MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof BodyTooLarge) return json({ detail: "Request too large" }, 413);
+    return json({ detail: "Invalid request" }, 400);
   }
 
   let password: unknown;
   try {
-    const body: unknown = await req.json();
+    const body: unknown = JSON.parse(text);
     password = typeof body === "object" && body !== null ? (body as { password?: unknown }).password : undefined;
   } catch {
     return json({ detail: "Invalid request" }, 400);
   }
-  if (typeof password !== "string" || password.length === 0) {
+  if (typeof password !== "string" || password.length === 0 || password.length > MAX_PASSWORD_CHARS) {
     return json({ detail: "Invalid request" }, 400);
   }
 
