@@ -163,8 +163,12 @@ describe("dashboard auth + proxy against a fake backend", () => {
 
   it("a backend 401 clears the cookie", async () => {
     expireTokens = true;
-    const res = await GET(proxyReq("GET", "inbox", cookie), ctx(["inbox"]));
-    expireTokens = false;
+    let res: Response;
+    try {
+      res = await GET(proxyReq("GET", "inbox", cookie), ctx(["inbox"]));
+    } finally {
+      expireTokens = false;
+    }
     expect(res.status).toBe(401);
     const set = res.headers.get("set-cookie") ?? "";
     expect(set).toMatch(/cg_token=;/);

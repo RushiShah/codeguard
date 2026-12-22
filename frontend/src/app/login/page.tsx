@@ -24,7 +24,16 @@ export default function LoginPage() {
         navigate("/");
         return;
       }
-      setError(new Error(res.status === 401 ? "Invalid password" : "Sign in failed"));
+      let message = res.status === 401 ? "Invalid password" : "Sign in failed";
+      if (res.status === 503) {
+        try {
+          const body = (await res.json()) as { detail?: unknown };
+          if (typeof body?.detail === "string") message = body.detail;
+        } catch {
+          // keep the fixed message
+        }
+      }
+      setError(new Error(message));
     } catch {
       setError(new Error("Could not reach the server"));
     }

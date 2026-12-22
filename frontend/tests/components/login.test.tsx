@@ -44,6 +44,27 @@ describe("login page", () => {
     expect(screen.getByRole("button", { name: /sign in/i })).not.toBeDisabled();
   });
 
+  it("shows the 503 detail string", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: "Authentication is not configured" }), { status: 503 })));
+    render(<LoginPage />);
+    submit();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Authentication is not configured");
+  });
+
+  it("uses a fixed message when the 503 detail is not a string or body is not JSON", async () => {
+    const f = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: { evil: "x" } }), { status: 503 }))
+      .mockResolvedValueOnce(new Response("<html>oops</html>", { status: 503 }));
+    vi.stubGlobal("fetch", f);
+    render(<LoginPage />);
+    submit();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Sign in failed");
+    await waitFor(() => expect(screen.getByRole("button", { name: /sign in/i })).not.toBeDisabled());
+    submit();
+    await waitFor(() => expect(f).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^Sign in failed$/);
+  });
+
   it("disables the button while submitting", async () => {
     let resolve!: (r: Response) => void;
     vi.stubGlobal("fetch", vi.fn().mockReturnValue(new Promise<Response>((r) => (resolve = r))));

@@ -40,6 +40,8 @@ npm run dev
   `Origin` header, if present, must match the dashboard's own origin.
 - **Host allow-list.** Middleware rejects any request whose `Host` is not allow-listed
   (HTTP 421), which blocks DNS rebinding.
+- **Cookie flags and lifetime.** The cookie is `Secure` only over https. Its lifetime
+  follows the JWT `exp`, bounded to 1 s..7 days (otherwise 8 h).
 - **Logout is client-side only.** It clears the cookie, but the backend has no
   revocation list, so the JWT stays valid until it expires (12 hours).
 - **No login rate limit yet.** Set a strong password. Do not expose this to a network:
@@ -51,8 +53,8 @@ npm run dev
 - **Inbox** (`/`): pull requests across all projects that need attention.
 - **Review** (`/pulls/<id>`): the PR's revisions, findings, verdict and draft review;
   edit the draft, preview exactly what would be posted, and post it to GitHub.
-- **Projects** (`/projects`): list projects, add one, and change its settings such as
-  privacy mode and the review toggle.
+- **Projects** (`/projects`): list projects, add one, and toggle review on or off, poll
+  now, and add a GitHub project. Privacy mode is shown read-only.
 - **Standards** (`/standards`): packs and rules, enable/disable, and suggested rules
   generated from your code.
 

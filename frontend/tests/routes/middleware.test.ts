@@ -83,6 +83,18 @@ describe("middleware host allow-list", () => {
     expect(res.headers.get("x-middleware-next")).toBeNull();
   });
 
+  it("421 response denies framing", () => {
+    const res = run("/", { host: "evil.test" });
+    expect(res.headers.get("x-frame-options")).toBe("DENY");
+    expect(res.headers.get("content-security-policy")).toBe("default-src 'none'; frame-ancestors 'none'");
+  });
+
+  it("login meta-refresh page denies framing", () => {
+    const res = run("/");
+    expect(res.headers.get("x-frame-options")).toBe("DENY");
+    expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+  });
+
   it("returns 421 when the Host header is missing", () => {
     expect(run("/", { host: null }).status).toBe(421);
   });

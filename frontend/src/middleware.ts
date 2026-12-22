@@ -30,7 +30,13 @@ export function middleware(req: NextRequest): NextResponse {
   if (!hostAllowed(req.headers.get("host"), allowedHosts(process.env.DASHBOARD_ALLOWED_HOSTS))) {
     return NextResponse.json(
       { detail: "Misdirected request" },
-      { status: 421, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
+      { status: 421, headers: {
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+        },
+      },
     );
   }
 
@@ -44,6 +50,8 @@ export function middleware(req: NextRequest): NextResponse {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "content-security-policy": "frame-ancestors 'none'",
     },
   });
 }

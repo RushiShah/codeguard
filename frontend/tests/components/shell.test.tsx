@@ -69,10 +69,20 @@ describe("Shell", () => {
     expect(init.headers["x-cg-csrf"]).toBe("1");
   });
 
-  it("navigates to /login even if logout fetch fails", async () => {
+  it("shows an error and does not navigate if logout fetch fails", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("x")));
     render(<Shell>x</Shell>);
     fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/login"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Sign out failed");
+    expect(navigate).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /sign out/i })).not.toBeDisabled();
+  });
+
+  it.each([403, 500])("shows an error and does not navigate on logout status %i", async (status) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status })));
+    render(<Shell>x</Shell>);
+    fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("your session may still be active");
+    expect(navigate).not.toHaveBeenCalled();
   });
 });

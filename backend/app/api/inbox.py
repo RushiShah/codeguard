@@ -48,9 +48,12 @@ class InboxItemOut(BaseModel):
 
 @router.get("/inbox", response_model=list[InboxItemOut])
 def inbox(session: Session = Depends(get_session)) -> list[InboxItemOut]:
-    """Open pull requests of review-enabled projects, most severe recommendation first, then
-    newest first by created_at (PullRequest has no updated_at; at most 200). One joined query. ``posted`` means a summary comment
-    was posted for the pull request's current head revision."""
+    """Open pull requests of review-enabled projects, most severe recommendation first,
+    then newest first by created_at (PullRequest has no updated_at; at most 200).
+
+    One joined query. ``posted`` means a summary comment was posted for the pull
+    request's current head revision.
+    """
     org = get_or_create_default_org(session)
     has_draft = exists().where(
         ReviewDraft.revision_id == PullRequestRevision.id,

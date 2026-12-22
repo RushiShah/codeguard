@@ -8,18 +8,25 @@ import { navigate } from "@/lib/nav";
 export function Shell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const [busy, setBusy] = useState(false);
+  const [signOutError, setSignOutError] = useState(false);
 
   // The login page is outside the shell.
   if (pathname === "/login") return <>{children}</>;
 
   async function signOut() {
     setBusy(true);
+    setSignOutError(false);
     try {
-      await fetch("/api/auth/logout", { method: "POST", headers: { "x-cg-csrf": "1" } });
+      const res = await fetch("/api/auth/logout", { method: "POST", headers: { "x-cg-csrf": "1" } });
+      if (res.ok) {
+        navigate("/login");
+        return;
+      }
     } catch {
-      // cookie clearing is best-effort; still leave
+      // fall through to the error
     }
-    navigate("/login");
+    setSignOutError(true);
+    setBusy(false);
   }
 
   return (
@@ -34,6 +41,11 @@ export function Shell({ children }: { children: ReactNode }) {
         <button type="button" onClick={signOut} disabled={busy}>
           Sign out
         </button>
+        {signOutError && (
+          <span role="alert" className="error-box">
+            Sign out failed — your session may still be active
+          </span>
+        )}
       </header>
       <main className="shell-main">{children}</main>
     </>
