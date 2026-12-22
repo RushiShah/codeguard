@@ -9,3 +9,5 @@ snapshots/
 backend/worker.log
 backend/worker.out.log
 standards-tmp/
+frontend/node_modules
+frontend/.next
