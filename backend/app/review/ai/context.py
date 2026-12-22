@@ -196,6 +196,30 @@ def redact_patch(patch: str, secret_lines: set[int]) -> str:
     return _redact_patch(patch, secret_lines)[0]
 
 
+def redact_text(text: str) -> str:
+    """Redact one whole untrusted text (a source file, not a patch): every line of a private
+    key block (see ``_KeyBlocks``; an END ... PRIVATE KEY line with no BEGIN before it too)
+    and every line that looks like a credential assignment (``_REMOVED_CREDENTIAL``) becomes
+    ``SECRET_LINE_MARKER`` (a trailing CR is kept), then every ``SECRET_TOKEN_PATTERNS``
+    match becomes ``SECRET_TOKEN_MARKER``. Never raises; changes no other function here."""
+    if not text:
+        return text
+    keys = _KeyBlocks()
+    out = []
+    for line in text.split("\n"):
+        orphan_end = (
+            not keys.inside and _PEM_BEGIN.search(line) is None
+            and _PEM_END.search(line) is not None
+        )
+        if keys.secret(line) or orphan_end or _REMOVED_CREDENTIAL.search(line) is not None:
+            line = SECRET_LINE_MARKER + ("\r" if line.endswith("\r") else "")
+        out.append(line)
+    s = "\n".join(out)
+    for pattern in SECRET_TOKEN_PATTERNS:
+        s = pattern.sub(SECRET_TOKEN_MARKER, s)
+    return s
+
+
 def number_patch(patch: str) -> str:
     """Prefix each ``+``/context line of a (redacted) patch with its head-file line number,
     right-aligned to one width per patch, then a space and the original line. Other lines

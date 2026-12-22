@@ -48,6 +48,7 @@ from app.review.poller import poll_project
 from app.review.post.poster import REFUSAL_MESSAGES, PostRefused, post_review
 from app.review.reviewer import missing_review_inputs, review_revision
 from app.review.tools.runner import run_tools
+from app.standards.suggest import SuggestFailed, suggest_standards
 
 log = logging.getLogger(__name__)
 
@@ -81,6 +82,14 @@ class _UnknownKind(Exception):
 
 class _BadPayload(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class _JobFailed:
+    """A handler's final, recorded failure: the handler's writes (e.g. an ``llm_usage``
+    row) are committed with the job marked ``failed`` with this fixed ``error``, no retry."""
+
+    error: str
 
 
 @dataclass(frozen=True)
@@ -345,6 +354,24 @@ def _handle_post(session, claim, store, make_api, fetcher, token, settings):
     return None  # creates no snapshot
 
 
+def _handle_suggest(session, claim, store, make_api, fetcher, token, settings):
+    """Draft suggested guidance standards for a project (suggest_standards). Uses no GitHub
+    API and no token. Every gate (privacy, enabled, snapshot, budget) is re-checked by
+    suggest_standards; its fixed failures, provider failures included, end the job as
+    ``failed`` with that fixed string and no retry (the usage row of a failed call is kept).
+    Only unexpected errors (database, ...) propagate to the shared classification.
+    suggest_standards is looked up at call time (tests replace it)."""
+    pid = _uuid(claim.payload.get("project_id"))
+    project = session.get(Project, pid) if pid else None
+    if project is None:
+        return None  # deleted since it was queued; nothing to do
+    try:
+        suggest_standards(session, store, project, settings)
+    except SuggestFailed as exc:
+        return _JobFailed(exc.error)
+    return None  # creates no snapshot
+
+
 _HANDLERS = {
     "poll_project": _handle_poll,
     "ingest_revision": _handle_ingest,
@@ -352,6 +379,7 @@ _HANDLERS = {
     "run_tools": _handle_tools,
     "review_revision": _handle_review,
     "post_review": _handle_post,
+    "suggest_standards": _handle_suggest,
 }
 
 
@@ -517,12 +545,21 @@ def _run_handler(session_factory, store, make_api, fetcher, claim: _Claim, setti
     snapshot_id = None
     with session_factory() as session:
         try:
-            snapshot_id = handler(session, claim, store, make_api, fetcher, token, settings)
+            result = handler(session, claim, store, make_api, fetcher, token, settings)
+            failed = result if isinstance(result, _JobFailed) else None
+            snapshot_id = None if failed is not None else result
             job = _lock_lease(session, claim)
             if job is None:
                 session.rollback()
                 _delete_snapshot(store, snapshot_id)
                 return "lease lost, work discarded"
+            if failed is not None:
+                job.status = "failed"
+                job.last_error = failed.error
+                job.locked_at = None
+                session.flush()
+                session.commit()
+                return f"failed ({failed.error})"
             complete(session, job)
             session.commit()
         except BaseException:

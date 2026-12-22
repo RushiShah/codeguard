@@ -463,6 +463,8 @@ def test_401_without_auth(client, session, monkeypatch):
         ("post", f"/standards/{rid}/accept", None),
         ("post", f"/standards/{rid}/reject", None),
         ("post", f"/projects/{pid}/standards/override", {"key": "k1", "enabled": True}),
+        ("get", f"/projects/{pid}/standards/recommendations", None),
+        ("post", f"/projects/{pid}/standards/suggest", None),
     ]
     for m, path, js in calls:
         r = getattr(client, m)(path, **({"json": js} if js is not None else {}))
@@ -538,3 +540,104 @@ def test_length_boundaries(api, session):
     r = api.post(f"/projects/{uuid.uuid4()}/standards/override",
                  json={"key": "k" * 65, "enabled": True})
     assert r.status_code == 422
+
+
+# ---- Task 7: recommendations and AI-drafted suggestions ----
+
+
+def test_recommendations_route(api, session, org):
+    p = mk_project(session)
+    r = api.get(f"/projects/{p.id}/standards/recommendations")
+    assert r.status_code == 200 and r.json() == []
+    mk_snapshot(session, p, ["python"])
+    r = api.get(f"/projects/{p.id}/standards/recommendations")
+    assert r.json() == [{
+        "pack_id": "python-core", "ecosystem": "python",
+        "title": PACKS["python-core"].title,
+        "reason": "python detected in the latest snapshot",
+    }]
+    api.post("/standards/packs/python-core/adopt")
+    assert api.get(f"/projects/{p.id}/standards/recommendations").json() == []
+    assert api.get(f"/projects/{uuid.uuid4()}/standards/recommendations").status_code == 404
+    op = mk_project(session, other_org(session))
+    r = api.get(f"/projects/{op.id}/standards/recommendations")
+    assert r.status_code == 404 and r.json() == {"detail": "Project not found"}
+
+
+@pytest.fixture
+def ai_on(monkeypatch):
+    s = get_settings()
+    monkeypatch.setattr(s, "ai_provider", "anthropic")
+    monkeypatch.setattr(s, "standards_enabled", True)
+    return s
+
+
+def _jobs(session):
+    from app.models import Job
+
+    return session.query(Job).filter_by(kind="suggest_standards").all()
+
+
+def test_suggest_route_queues_and_dedupes(api, session, org, ai_on):
+    p = mk_project(session)
+    mk_snapshot(session, p, ["python"])
+    r = api.post(f"/projects/{p.id}/standards/suggest")
+    assert r.status_code == 202
+    j = r.json()
+    assert j["queued"] is True and set(j) == {"queued", "job_id"}
+    (job,) = _jobs(session)
+    assert str(job.id) == j["job_id"]
+    assert job.dedupe_key == f"suggest:{p.id}" and job.payload == {"project_id": str(p.id)}
+    r = api.post(f"/projects/{p.id}/standards/suggest")
+    assert r.status_code == 409 and r.json() == {"detail": "suggestion in progress"}
+    assert len(_jobs(session)) == 1
+    # Another project has its own key.
+    p2 = mk_project(session, name="p2")
+    mk_snapshot(session, p2, ["python"])
+    assert api.post(f"/projects/{p2.id}/standards/suggest").status_code == 202
+    # Once the job is finished a new one may be queued.
+    job.status = "done"
+    session.flush()
+    assert api.post(f"/projects/{p.id}/standards/suggest").status_code == 202
+
+
+def test_suggest_route_409s(api, session, org, ai_on, monkeypatch):
+    p = mk_project(session)
+    r = api.post(f"/projects/{p.id}/standards/suggest")
+    assert r.status_code == 409 and r.json() == {"detail": "no snapshot"}
+    mk_snapshot(session, p, ["python"], status="failed")
+    assert api.post(f"/projects/{p.id}/standards/suggest").json() == {"detail": "no snapshot"}
+    mk_snapshot(session, p, ["python"])
+    monkeypatch.setattr(ai_on, "ai_provider", " ")
+    r = api.post(f"/projects/{p.id}/standards/suggest")
+    assert r.status_code == 409 and r.json() == {"detail": "not enabled"}
+    monkeypatch.setattr(ai_on, "ai_provider", "anthropic")
+    monkeypatch.setattr(ai_on, "standards_enabled", False)
+    assert api.post(f"/projects/{p.id}/standards/suggest").json() == {"detail": "not enabled"}
+    monkeypatch.setattr(ai_on, "standards_enabled", True)
+    p.privacy_mode = "tools_only"
+    session.flush()
+    r = api.post(f"/projects/{p.id}/standards/suggest")
+    assert r.status_code == 409 and r.json() == {"detail": "privacy mode"}
+    assert _jobs(session) == []
+
+
+def test_suggest_route_404s(api, session, org, ai_on):
+    assert api.post(f"/projects/{uuid.uuid4()}/standards/suggest").status_code == 404
+    op = mk_project(session, other_org(session))
+    mk_snapshot(session, op, ["python"])
+    r = api.post(f"/projects/{op.id}/standards/suggest")
+    assert r.status_code == 404 and r.json() == {"detail": "Project not found"}
+    assert _jobs(session) == []
+
+
+def test_suggested_project_rules_listed_by_status(api, session, org):
+    p = mk_project(session)
+    mk_rule(session, org.id, p, key="sug-a", status="suggested", origin="suggested",
+            enabled=False)
+    mk_rule(session, org.id, p, key="active-a")
+    r = api.get(f"/standards?project_id={p.id}&status=suggested")
+    assert [(x["key"], x["status"], x["enabled"]) for x in r.json()] == [
+        ("sug-a", "suggested", False)]
+    assert api.get(f"/standards?project_id={p.id}&include=effective").json()[0]["key"] == (
+        "active-a")

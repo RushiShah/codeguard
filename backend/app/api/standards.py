@@ -14,10 +14,12 @@ from starlette.responses import JSONResponse
 
 from app.api.projects import _get_project
 from app.auth import require_user
+from app.config import Settings, get_settings
 from app.db import get_session
 from app.models import StandardRule
 from app.org import get_or_create_default_org
-from app.standards import service
+from app.review.jobs import enqueue
+from app.standards import service, suggest
 from app.standards.packs import get_pack, pack_summaries
 from app.standards.rules import RuleError
 
@@ -156,6 +158,18 @@ class AdoptOut(BaseModel):
 class ValidateOut(BaseModel):
     ok: bool
     canonical_yaml: str | None
+
+
+class RecommendationOut(BaseModel):
+    pack_id: str
+    ecosystem: str
+    title: str
+    reason: str
+
+
+class SuggestOut(BaseModel):
+    queued: bool
+    job_id: uuid.UUID
 
 
 def _now() -> datetime:
@@ -365,3 +379,55 @@ def override_rule(
     if row is None:
         raise HTTPException(status_code=404, detail="rule not found")
     return row
+
+
+@router.get(
+    "/projects/{project_id}/standards/recommendations", response_model=list[RecommendationOut]
+)
+def recommendations(
+    project_id: uuid.UUID, session: Session = Depends(get_session)
+) -> list[RecommendationOut]:
+    """Starter packs for the ecosystems of the project's latest snapshot that the
+    organisation has not adopted yet. Deterministic; no model is called."""
+    project = _get_project(session, project_id)
+    return [
+        RecommendationOut(pack_id=r.pack_id, ecosystem=r.ecosystem, title=r.title,
+                          reason=r.reason)
+        for r in suggest.recommend_packs(session, project)
+    ]
+
+
+def suggest_dedupe_key(project_id: uuid.UUID) -> str:
+    # One active suggestion job per project.
+    return f"suggest:{project_id}"
+
+
+@router.post(
+    "/projects/{project_id}/standards/suggest", status_code=202, response_model=SuggestOut
+)
+def queue_suggestions(
+    project_id: uuid.UUID,
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> SuggestOut:
+    """Queue the opt-in AI suggestion job (``suggest_standards``). Sends nothing itself.
+
+    404 "Project not found"; 409, checked in this order: "privacy mode" (the project is not
+    ``full_ai``), "not enabled" (no ``ai_provider`` or standards off), "no snapshot" (no
+    ready snapshot), "suggestion in progress" (a job for this project is queued or running).
+    The job re-checks every gate when it runs."""
+    project = _get_project(session, project_id)
+    if project.privacy_mode != "full_ai":
+        raise HTTPException(status_code=409, detail="privacy mode")
+    if not (settings.ai_provider or "").strip() or not settings.standards_enabled:
+        raise HTTPException(status_code=409, detail="not enabled")
+    if suggest.latest_snapshot(session, project) is None:
+        raise HTTPException(status_code=409, detail="no snapshot")
+    with _tx(session):
+        job = enqueue(
+            session, "suggest_standards", suggest_dedupe_key(project.id),
+            {"project_id": str(project.id)},
+        )
+        if job is None:
+            raise HTTPException(status_code=409, detail="suggestion in progress")
+    return SuggestOut(queued=True, job_id=job.id)

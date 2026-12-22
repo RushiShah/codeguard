@@ -29,6 +29,7 @@ from app.models import (
     Review,
     RevisionAnalysis,
     Snapshot,
+    SnapshotFile,
     ToolRun,
 )
 from app.review.github_api import ChangedFile, PullsPage, PullSummary
@@ -1830,3 +1831,173 @@ def test_stale_job_with_attempts_left_is_still_reclaimed_and_run(sf, store):
     assert out is True
     job = job_row(sf, jid)
     assert (job.status, job.attempts, job.last_error) == ("done", 2, None)
+
+
+# ---- suggest_standards ----
+
+SUGGEST_PY = "".join(f"def f_{i}(a: int) -> int:\n    return a + {i}\n" for i in range(20))
+
+
+def queue_suggest(sf, store, privacy="full_ai", with_snapshot=True):
+    """A project with a ready snapshot (one python file) and a queued suggest job."""
+    with sf() as s:
+        p = seed_project(s)
+        p.privacy_mode = privacy
+        if with_snapshot:
+            snap = Snapshot(
+                organization_id=p.organization_id, project_id=p.id, source_ref="x",
+                status="ready", stack={"ecosystems": ["python"], "frameworks": []},
+            )
+            s.add(snap)
+            s.flush()
+            data = SUGGEST_PY.encode()
+            s.add(SnapshotFile(organization_id=p.organization_id, snapshot_id=snap.id,
+                               path="app/main.py", size_bytes=len(data), sha256="0" * 64,
+                               is_binary=False))
+            store.put(snap.id, "app/main.py", data)
+        enqueue(s, "suggest_standards", f"suggest:{p.id}", {"project_id": str(p.id)},
+                run_after=past())
+        s.commit()
+        return p.id
+
+
+def use_fake_provider(monkeypatch, response=None, error=None):
+    from app.review.ai import provider
+    from app.review.ai.types import LLMResponse
+    from tests.review.ai.conftest import FakeProvider
+
+    if response is None and error is None:
+        response = LLMResponse(
+            data={"rules": [{
+                "key": "type-hints", "title": "Use type hints", "severity": "low",
+                "guidance": "Annotate parameters and return values.",
+                "why_from_code": "app/main.py annotates every function",
+            }]},
+            model="fake-model", input_tokens=10, output_tokens=5,
+        )
+    fake = FakeProvider(response, error)
+    monkeypatch.setattr(provider, "get_provider", fake.factory)
+    return fake
+
+
+def suggest_rows(sf, pid):
+    from app.models import StandardRule
+
+    with sf() as s:
+        return s.scalars(sa.select(StandardRule).where(StandardRule.project_id == pid)).all()
+
+
+def usage(sf):
+    from app.models import LlmUsage
+
+    with sf() as s:
+        return s.scalars(sa.select(LlmUsage)).all()
+
+
+def test_suggest_handler_is_registered():
+    from app import worker
+
+    assert worker._HANDLERS["suggest_standards"] is worker._handle_suggest
+
+
+def test_suggest_job_stores_suggested_rules(sf, store, monkeypatch):
+    pid = queue_suggest(sf, store)
+    fake = use_fake_provider(monkeypatch)
+    out, seen = run(sf, store)
+    assert out is True and seen == []  # no GitHub API is built
+    job = job_of(sf, "suggest_standards")
+    assert (job.status, job.last_error) == ("done", None)
+    (rule,) = suggest_rows(sf, pid)
+    assert (rule.key, rule.status, rule.origin, rule.enabled, rule.kind) == (
+        "type-hints", "suggested", "suggested", False, "guidance")
+    (u,) = usage(sf)
+    assert (u.status, u.input_tokens, u.output_tokens, u.revision_id) == ("ok", 10, 5, None)
+    assert len(fake.requests) == 1 and "app/main.py" in fake.requests[0].user
+
+
+def test_suggest_job_provider_failure_is_final_and_recorded(sf, store, monkeypatch):
+    from app.review.ai.types import LLMUnavailable
+
+    pid = queue_suggest(sf, store)
+    fake = use_fake_provider(monkeypatch, error=LLMUnavailable())
+    run(sf, store)
+    job = job_of(sf, "suggest_standards")
+    assert (job.status, job.last_error, job.attempts, job.locked_at) == (
+        "failed", "ai: unavailable", 1, None)
+    assert suggest_rows(sf, pid) == []
+    (u,) = usage(sf)
+    assert (u.status, u.input_tokens, u.output_tokens) == ("error", 0, 0)
+    # No retry storm: nothing is left to claim.
+    assert run(sf, store)[0] is False and len(fake.requests) == 1
+
+
+def test_suggest_job_tools_only_refused_without_provider(sf, store):
+    # The conftest guard is active: constructing a provider would raise AssertionError and
+    # the job's error would then be "AssertionError", not "privacy mode".
+    pid = queue_suggest(sf, store, privacy="tools_only")
+    run(sf, store)
+    job = job_of(sf, "suggest_standards")
+    assert (job.status, job.last_error) == ("failed", "privacy mode")
+    assert suggest_rows(sf, pid) == [] and usage(sf) == []
+
+
+def test_suggest_job_no_snapshot_and_missing_project(sf, store):
+    queue_suggest(sf, store, with_snapshot=False)
+    run(sf, store)
+    assert job_of(sf, "suggest_standards").last_error == "no snapshot"
+    with sf() as s:
+        s.execute(sa.delete(Job))
+        enqueue(s, "suggest_standards", "suggest:gone",
+                {"project_id": "00000000-0000-0000-0000-000000000000"}, run_after=past())
+        s.commit()
+    run(sf, store)
+    job = job_of(sf, "suggest_standards")
+    assert (job.status, job.last_error) == ("done", None)
+
+
+def test_suggest_job_budget_exceeded(sf, store, monkeypatch):
+    from app.models import LlmUsage
+
+    pid = queue_suggest(sf, store)
+    with sf() as s:
+        org = s.scalars(sa.select(Organization)).first()
+        s.add(LlmUsage(organization_id=org.id, provider="x", model="m",
+                       input_tokens=SETTINGS.ai_monthly_token_cap, output_tokens=0,
+                       status="ok", created_at=datetime.now(timezone.utc)))
+        s.commit()
+    fake = use_fake_provider(monkeypatch)
+    run(sf, store)
+    job = job_of(sf, "suggest_standards")
+    assert (job.status, job.last_error) == ("failed", "budget exceeded")
+    assert fake.factory_calls == 0 and suggest_rows(sf, pid) == []
+
+
+def test_suggest_job_unexpected_error_retries(sf, store, monkeypatch):
+    from app import worker
+
+    def boom(*a, **kw):
+        raise RuntimeError("db down")
+
+    queue_suggest(sf, store)
+    monkeypatch.setattr(worker, "suggest_standards", boom)
+    run(sf, store)
+    job = job_of(sf, "suggest_standards")
+    assert (job.status, job.last_error) == ("queued", "RuntimeError")
+
+
+def test_suggest_job_lease_lost_discards_work(sf, store, monkeypatch):
+    from app import worker
+    from app.standards.suggest import suggest_standards as real
+
+    pid = queue_suggest(sf, store)
+    use_fake_provider(monkeypatch)
+    steal = steal_lease(sf)
+
+    def stealing(session, store_, project, settings):
+        out = real(session, store_, project, settings)
+        steal()
+        return out
+
+    monkeypatch.setattr(worker, "suggest_standards", stealing)
+    run(sf, store)
+    assert suggest_rows(sf, pid) == [] and usage(sf) == []

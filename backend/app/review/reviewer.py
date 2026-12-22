@@ -110,6 +110,12 @@ def _tokens_this_month(session: Session, now: datetime) -> int:
     return int(total or 0)
 
 
+def tokens_this_month(session: Session, now: datetime) -> int:
+    """Input + output tokens recorded in ``llm_usage`` since the start of ``now``'s UTC
+    month: the figure the monthly token cap (``ai_monthly_token_cap``) is checked against."""
+    return _tokens_this_month(session, now)
+
+
 def _count(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
