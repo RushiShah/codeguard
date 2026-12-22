@@ -1004,3 +1004,10 @@ CG_LIVE_TOOLS=1 .venv/Scripts/python -W error -m pytest -q tests/standards/test_
 - **Python.** Upgrade to 3.13.9 or newer: 3.13.7 predates a `zipfile` security fix. The design
   does not depend on that fix.
 - **Docker ports.** Postgres is on `127.0.0.1:5433` and Redis on `127.0.0.1:6380`.
+
+## Dashboard
+
+A local web UI lives in [`../frontend`](../frontend/README.md): inbox, PR review with
+guarded posting, projects and standards. Start this backend on `127.0.0.1:8000`, then
+`cd frontend && npm install && npm run dev` and open <http://localhost:3000>. Setup,
+security model and limits are in the frontend README.
