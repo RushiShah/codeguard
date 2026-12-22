@@ -155,9 +155,24 @@ def test_unknown_standard_dropped_and_counted():
     assert r.findings == [] and r.stats["dropped_unknown_standard"] == 1
 
 
-def test_any_standard_unknown_without_standards():
-    r = vrun([finding(standard="no-eval")])
-    assert r.findings == [] and r.stats["dropped_unknown_standard"] == 1
+@pytest.mark.parametrize("stds", [None, {}])
+def test_any_standard_unknown_without_standards(stds):
+    # No standards offered: the model's "standard" is cleared and the finding kept.
+    r = vrun([finding(standard="no-eval")], stds)
+    (f,) = r.findings
+    assert f.standard == "" and f.severity == "high"
+    assert r.stats["dropped_unknown_standard"] == 0 and r.stats["standard_ignored"] == 1
+
+
+@pytest.mark.parametrize("bad,stat", [
+    (dict(start_line=1, end_line=1, evidence="import os"), "dropped_outside_diff"),
+    (dict(path="app/elsewhere.py"), "dropped_path_not_in_pr"),
+    (dict(evidence="nothing like this here"), "dropped_evidence_missing"),
+])
+def test_known_standard_still_subject_to_normal_checks(bad, stat):
+    r = vrun([finding(standard="no-eval", **bad)], STDS)
+    assert r.findings == [] and r.stats[stat] == 1
+    assert r.stats["dropped_unknown_standard"] == 0
 
 
 def test_known_standard_kept_and_severity_clamped():
@@ -284,8 +299,8 @@ def test_disabled_setting_runs_no_standards_query(session, store):
     assert req.system == build_system_prompt(6)
     r = only_review(session, rev)
     assert r.stats["standards_guidance_rules"] == 0
-    assert r.stats["dropped_unknown_standard"] == 1
-    assert findings(session, rev, "ai_suspected") == []
+    assert r.stats["dropped_unknown_standard"] == 0 and r.stats["standard_ignored"] == 1
+    assert [f.rule_id for f in findings(session, rev, "ai_suspected")] == ["ai:review"]
 
 
 def _explode(*a, **k):

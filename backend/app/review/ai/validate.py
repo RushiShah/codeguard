@@ -9,7 +9,8 @@ that repeats an earlier (higher-ranked) one is dropped before the ``ai_max_ai_fi
 
 A finding naming an owner standard (non-empty ``standard``) survives only when that key is
 one of the guidance rules sent with the prompt; its severity is then clamped to at most
-the rule's severity (never raised).
+the rule's severity (never raised). When no standards were sent, a non-empty ``standard``
+is cleared (``standard_ignored``) and the finding is checked as usual.
 """
 
 import re
@@ -52,6 +53,7 @@ STAT_KEYS = (
     "dropped_over_cap",
     "dropped_bad_entry",
     "dropped_unknown_standard",
+    "standard_ignored",
     "triage_ignored",
 )
 
@@ -235,8 +237,12 @@ def validate_ai_output(
         if f is None:
             stats["dropped_bad_entry"] += 1
             continue
+        if f["standard"] and not standards:
+            # No standards were offered: the model's value means nothing, keep the finding.
+            f["standard"] = ""
+            stats["standard_ignored"] += 1
         if f["standard"]:
-            rule = (standards or {}).get(f["standard"])
+            rule = standards.get(f["standard"])
             if rule is None:
                 stats["dropped_unknown_standard"] += 1
                 continue
