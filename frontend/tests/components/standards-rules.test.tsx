@@ -14,6 +14,7 @@ vi.mock("@/lib/api", async () => {
     api: {
       projects: vi.fn(), packs: vi.fn(), adoptPack: vi.fn(), rules: vi.fn(), createRule: vi.fn(),
       patchRule: vi.fn(), deleteRule: vi.fn(), validateRule: vi.fn(), override: vi.fn(),
+      recommendations: vi.fn(), suggest: vi.fn(), acceptRule: vi.fn(), rejectRule: vi.fn(),
     },
   };
 });
@@ -49,8 +50,8 @@ const PROJ: Project = {
 
 /** Project scope issues three list calls: effective, the project's own rows, the org rows. */
 function projectRules({ effective, own = [], org = [] }: { effective: Rule[]; own?: Rule[]; org?: Rule[] }) {
-  m(api.rules).mockImplementation(async (q: { include?: string; projectId?: string }) =>
-    q.include === "effective" ? effective : q.projectId ? own : org,
+  m(api.rules).mockImplementation(async (q: { include?: string; projectId?: string; status?: string }) =>
+    q.status === "suggested" ? [] : q.include === "effective" ? effective : q.projectId ? own : org,
   );
 }
 
@@ -65,7 +66,8 @@ describe("standards page", () => {
     Object.values(api).forEach((f) => m(f).mockReset());
     m(api.projects).mockResolvedValue([PROJ]);
     m(api.packs).mockResolvedValue([PACK]);
-    m(api.rules).mockResolvedValue([rule()]);
+    m(api.rules).mockImplementation(async (q: { status?: string } = {}) => (q.status === "suggested" ? [] : [rule()]));
+    m(api.recommendations).mockResolvedValue([]);
   });
 
   it("lists packs and adopts only on click, showing counts", async () => {
@@ -340,11 +342,21 @@ describe("standards page", () => {
     expect(api.rules).not.toHaveBeenCalled();
   });
 
-  it("has a marked suggestions slot (Task 11)", async () => {
+  it("shows suggestions in project scope only", async () => {
     nav.query = `project=${P}`;
     m(api.rules).mockResolvedValue([]);
+    const { unmount } = render(<StandardsPage />);
+    const slot = await screen.findByTestId("suggestions-slot");
+    expect(await within(slot).findByRole("button", { name: "Draft rules from this codebase" })).toBeInTheDocument();
+    await waitFor(() => expect(api.recommendations).toHaveBeenCalledWith(P));
+    expect(api.rules).toHaveBeenCalledWith({ projectId: P, status: "suggested" });
+    unmount();
+    m(api.recommendations).mockClear();
+    nav.query = "";
     render(<StandardsPage />);
-    expect(await screen.findByTestId("suggestions-slot")).toBeInTheDocument();
+    await screen.findByText("Organisation rules");
+    expect(screen.queryByTestId("suggestions-slot")).toBeNull();
+    expect(api.recommendations).not.toHaveBeenCalled();
   });
 });
 

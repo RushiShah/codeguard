@@ -7,6 +7,7 @@ import { ErrorBox } from "@/components/ErrorBox";
 import { PackList } from "@/components/PackList";
 import { RuleForm } from "@/components/RuleForm";
 import { RuleTable } from "@/components/RuleTable";
+import { Suggestions } from "@/components/Suggestions";
 import { ApiError, api } from "@/lib/api";
 import { useApi } from "@/lib/useApi";
 import type { OrgRuleRef } from "@/components/RuleForm";
@@ -100,10 +101,10 @@ function StandardsView({ projectId }: { projectId: string | null }) {
       </div>
       <PackList onAdopted={rules.reload} />
 
-      {/* Task 11: project suggestions (pack recommendations, AI rule drafts accept/reject) go here. */}
       {projectId && (
         <section data-testid="suggestions-slot" className="posting-slot">
           <h2>Suggestions</h2>
+          <Suggestions key={projectId} projectId={projectId} onChanged={rules.reload} />
         </section>
       )}
 
