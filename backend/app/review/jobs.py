@@ -3,13 +3,14 @@
 Payloads must hold ids only (never secrets) and are never logged.
 """
 import json
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Job
+from app.models import Job, Scan
 from app.org import get_or_create_default_org
 
 MAX_PAYLOAD_BYTES = 64 * 1024
@@ -18,8 +19,11 @@ DEDUPE_INDEX = "uq_jobs_active_kind_dedupe_key"
 # Kinds whose stale running jobs are failed ("interrupted") instead of re-claimed: their
 # side effects outside the database cannot be rolled back, so they never run twice unasked
 # (a post to GitHub; a paid AI call whose usage row a lost lease would roll back).
-NO_RECLAIM_KINDS = frozenset({"post_review", "suggest_standards"})
+NO_RECLAIM_KINDS = frozenset({"post_review", "suggest_standards", "scan_report"})
 INTERRUPTED = "interrupted"
+# Job kinds of a codebase scan: when one ends failed, its scan (payload scan_id) is failed
+# too, so a scan is never left queued/running with no job to finish it.
+SCAN_KINDS = frozenset({"scan_tools", "scan_report"})
 
 
 def _utcnow() -> datetime:
@@ -62,6 +66,21 @@ def enqueue(
     return job
 
 
+def _fail_scan(session: Session, job: Job, error: str, now: datetime) -> None:
+    """A stale scan job just failed in ``claim_next``: fail its unfinished scan with the
+    same fixed error."""
+    try:
+        sid = uuid.UUID(str((job.payload or {}).get("scan_id")))
+    except ValueError:
+        return
+    scan = session.get(Scan, sid, with_for_update=True)
+    if scan is not None and scan.status in ("queued", "running"):
+        scan.status = "failed"
+        scan.error = error[:255]
+        scan.finished_at = now
+        session.flush()
+
+
 def claim_next(
     session: Session, *, now: datetime | None = None, lock_timeout_s: int = 900
 ) -> Job | None:
@@ -87,6 +106,8 @@ def claim_next(
             job.last_error = "lock timeout, attempts exhausted"
             job.locked_at = None
             session.flush()
+            if job.kind in SCAN_KINDS:
+                _fail_scan(session, job, job.last_error, now)
             continue
         if job.status == "running" and job.kind in NO_RECLAIM_KINDS:
             # The worker died mid-job (killed, crashed, slept past the lease). It may have
@@ -95,6 +116,8 @@ def claim_next(
             job.last_error = INTERRUPTED
             job.locked_at = None
             session.flush()
+            if job.kind in SCAN_KINDS:
+                _fail_scan(session, job, INTERRUPTED, now)
             continue
         job.status = "running"
         job.attempts += 1

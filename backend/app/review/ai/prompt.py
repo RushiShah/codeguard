@@ -63,10 +63,13 @@ def select_standards(standards: Iterable[GuidanceRule]) -> tuple[GuidanceRule, .
     return tuple(by_key[k] for k in sorted(by_key))[:MAX_STANDARDS]
 
 
-def _standards_block(standards: Sequence[GuidanceRule]) -> str:
+def _standards_block(
+    standards: Sequence[GuidanceRule], header: str = STANDARDS_HEADER
+) -> str:
     """Owner text is bounded and flattened: each rule is exactly one ``- key [severity]:``
-    line, so it can never start a line of its own, and a fixed footer closes the block."""
-    lines = [STANDARDS_HEADER]
+    line, so it can never start a line of its own, and a fixed footer closes the block.
+    ``header`` is a fixed string (the codebase scan uses its own)."""
+    lines = [header]
     for rule in standards:
         lines.append(
             f"- {_one_line(rule.key, 64)} [{_one_line(rule.severity, 16)}]: "
