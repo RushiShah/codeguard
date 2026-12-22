@@ -256,6 +256,15 @@ describe("uploadZip", () => {
     expect(((init.body as FormData).get("file") as File).name).toBe("repo.zip");
   });
 
+  it("sends a file of exactly 200 MB", async () => {
+    const { api } = await load();
+    fetchMock.mockResolvedValue(json({ id: ID2 }, 201));
+    const edge = new File(["x"], "a.zip");
+    Object.defineProperty(edge, "size", { value: 200 * 1024 * 1024 });
+    await api.uploadZip(ID, edge);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects files over 200 MB locally", async () => {
     const { api } = await load();
     const big = { size: 200 * 1024 * 1024 + 1, name: "a.zip" } as File;

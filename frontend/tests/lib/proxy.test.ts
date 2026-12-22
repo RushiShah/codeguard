@@ -5,6 +5,7 @@ import {
   buildTarget,
   csrfOk,
   decodeJwtMaxAge,
+  forwardContentLength,
   hostAllowed,
   proxyTimeoutMs,
   BACKEND_TIMEOUT_MS,
@@ -231,7 +232,18 @@ describe("proxyTimeoutMs", () => {
     [`projects/${UUID}/scans`, "POST"],
     [`projects/${UUID}/snapshots/zip/x`, "POST"],
     [`scans/${UUID}`, "GET"],
+    ["Projects/x/snapshots/zip", "POST"],
+    ["projects/x/snapshots/zipx", "POST"],
   ])("is the default for %s %s", (path, method) => {
     expect(proxyTimeoutMs(path, method)).toBe(BACKEND_TIMEOUT_MS);
+  });
+});
+
+describe("forwardContentLength", () => {
+  it.each(["0", "123", "209715200", "123456789012"])("keeps %s", (v) => {
+    expect(forwardContentLength(v)).toBe(v);
+  });
+  it.each([null, "", "-1", "0x10", "1.5", " 12", "12 ", "1234567890123", "1,2", "abc"])("drops %j", (v) => {
+    expect(forwardContentLength(v)).toBeNull();
   });
 });

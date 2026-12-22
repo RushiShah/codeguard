@@ -179,3 +179,13 @@ export function proxyTimeoutMs(path: string, method: string): number {
     ? SNAPSHOT_TIMEOUT_MS
     : BACKEND_TIMEOUT_MS;
 }
+
+const CONTENT_LENGTH_RE = /^\d{1,12}$/;
+
+/**
+ * The inbound content-length to forward with a request body (the backend's upload
+ * size gate rejects chunked bodies), or null unless it is a plain digit string.
+ */
+export function forwardContentLength(value: string | null): string | null {
+  return value !== null && CONTENT_LENGTH_RE.test(value) ? value : null;
+}

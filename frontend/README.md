@@ -35,7 +35,8 @@ npm run dev
   the backend with `Authorization: Bearer <cookie token>`. Only these first path
   segments are forwarded: `projects`, `pulls`, `revisions`, `standards`, `snapshots`,
   `inbox`, and `auth/me`. Path segments are validated strictly (no `..`, encoded
-  dots, slashes or odd characters), and only a few request headers are forwarded.
+  dots, slashes or odd characters), and only a few request headers are forwarded (`content-type`, `accept`, and, on
+  requests with a body, a digits-only `content-length`; never `transfer-encoding`).
 - **CSRF.** Every state-changing request needs the `x-cg-csrf: 1` header, and an
   `Origin` header, if present, must match the dashboard's own origin.
 - **Host allow-list.** Middleware rejects any request whose `Host` is not allow-listed
