@@ -9,6 +9,7 @@ import { RuleForm } from "@/components/RuleForm";
 import { RuleTable } from "@/components/RuleTable";
 import { ApiError, api } from "@/lib/api";
 import { useApi } from "@/lib/useApi";
+import type { OrgRuleRef } from "@/components/RuleForm";
 import type { Rule } from "@/lib/types";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -23,6 +24,8 @@ interface Loaded {
   rules: Rule[];
   /** Keys of the organisation's active rules (marks a project row as an override). */
   orgKeys: string[];
+  /** Every active org rule's key and kind, shown or not (clash warnings in the form). */
+  org: OrgRuleRef[];
 }
 
 /**
@@ -35,7 +38,7 @@ interface Loaded {
 async function loadRules(projectId: string | null): Promise<Loaded> {
   if (!projectId) {
     const rules = await api.rules({ status: "active" });
-    return { scope: null, rules, orgKeys: rules.map((r) => r.key) };
+    return { scope: null, rules, orgKeys: rules.map((r) => r.key), org: rules.map(({ key, kind }) => ({ key, kind })) };
   }
   const [effective, own, org] = await Promise.all([
     api.rules({ projectId, include: "effective" }),
@@ -45,6 +48,9 @@ async function loadRules(projectId: string | null): Promise<Loaded> {
   const seen = new Set(effective.map((r) => r.id));
   const ownKeys = new Set(own.map((r) => r.key));
   const extraOwn = own.filter((r) => !seen.has(r.id)).map((r) => ({ ...r, scope: "project" }));
+  // Not filtered by ecosystem like the effective rows: the snapshot's detected ecosystems are
+  // not exposed to the dashboard, so these rows are kept (an override for an ecosystem the
+  // project lacks is harmless; it simply never matches).
   const disabledOrg = org
     .filter((r) => !r.enabled && !ownKeys.has(r.key) && !seen.has(r.id))
     .map((r) => ({ ...r, scope: "org" }));
@@ -54,6 +60,7 @@ async function loadRules(projectId: string | null): Promise<Loaded> {
     scope: projectId,
     rules: [...kept, ...extraOwn, ...disabledOrg].sort(byEcosystemKey),
     orgKeys: org.map((r) => r.key),
+    org: org.map(({ key, kind }) => ({ key, kind })),
   };
 }
 
@@ -131,7 +138,7 @@ function StandardsView({ projectId }: { projectId: string | null }) {
       <RuleForm
         key={projectId ?? "org"}
         projectId={projectId}
-        existing={loaded?.rules ?? []}
+        orgRules={loaded?.org}
         onCreated={rules.reload}
       />
     </div>

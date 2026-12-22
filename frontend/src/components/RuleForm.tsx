@@ -57,16 +57,22 @@ function check(f: Fields, forCreate: boolean): Errors {
 
 const EMPTY: Fields = { key: "", title: "", kind: "executable", ecosystem: "python", severity: "medium", guidance: "", yaml: "" };
 
+/** An active organisation rule's key and kind. */
+export interface OrgRuleRef {
+  key: string;
+  kind: string;
+}
+
 type ValidateResult = { canonical: string | null } | undefined;
 
 export function RuleForm({
   projectId,
-  existing = [],
+  orgRules,
   onCreated,
 }: {
   projectId: string | null;
-  /** Rows currently listed for this scope; used to warn about replacing an org rule. */
-  existing?: Rule[];
+  /** All active org rules (project scope); undefined while loading, which blocks Create. */
+  orgRules?: OrgRuleRef[];
   onCreated: (r: Rule) => void;
 }) {
   const [f, setF] = useState<Fields>(EMPTY);
@@ -77,7 +83,9 @@ export function RuleForm({
   const [confirming, setConfirming] = useState(false);
 
   // In project scope a new rule with an org rule's key shadows it for this project.
-  const clash = projectId ? existing.find((r) => r.scope === "org" && r.key === f.key) : undefined;
+  const clash = projectId && orgRules ? orgRules.find((r) => r.key === f.key) : undefined;
+  // Until the org rules are known a clash cannot be ruled out, so Create stays off.
+  const clashUnknown = projectId !== null && orgRules === undefined;
   const dropsCheck = clash?.kind === "executable" && f.kind === "guidance";
 
   function set<K extends keyof Fields>(k: K, v: Fields[K]) {
@@ -113,19 +121,20 @@ export function RuleForm({
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (busy) return;
+    if (busy || confirming || clashUnknown) return;
     const errs = check(f, true);
     setErrors(errs);
     setError(undefined);
     if (Object.keys(errs).length) return;
-    if (clash && !confirming) {
-      setConfirming(true); // the owner must confirm replacing the org rule
+    if (clash) {
+      setConfirming(true); // only the "Confirm replace" button may create it
       return;
     }
     await create();
   }
 
   async function create() {
+    if (busy) return;
     setConfirming(false);
     const body: Record<string, unknown> = {};
     if (projectId) body.project_id = projectId;
@@ -241,7 +250,7 @@ export function RuleForm({
           <button type="button" onClick={validate} disabled={busy !== undefined}>
             Validate
           </button>
-          <button type="submit" disabled={busy !== undefined}>
+          <button type="submit" disabled={busy !== undefined || confirming || clashUnknown}>
             Create rule
           </button>
           {confirming && (

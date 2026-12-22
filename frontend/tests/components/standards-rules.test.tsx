@@ -256,6 +256,60 @@ describe("standards page", () => {
     expect(m(api.createRule).mock.calls[0][0]).toMatchObject({ project_id: P, key: "no-print", kind: "guidance" });
   });
 
+  it("while confirming, a form submit, Enter or another Create click never sends", async () => {
+    nav.query = `project=${P}`;
+    projectRules({ effective: [rule({ scope: "org" })], org: [rule()] });
+    m(api.createRule).mockResolvedValue(rule({ id: R2, project_id: P }));
+    render(<StandardsPage />);
+    await screen.findByText("no-print", { selector: "td" });
+    fireEvent.change(screen.getByLabelText("Key"), { target: { value: "no-print" } });
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Mine" } });
+    fireEvent.change(screen.getByLabelText(/Semgrep YAML/), { target: { value: "pattern: x" } });
+    const createBtn = screen.getByRole("button", { name: "Create rule" });
+    fireEvent.click(createBtn);
+    expect(screen.getByRole("button", { name: "Confirm replace" })).toBeInTheDocument();
+    expect(createBtn).toBeDisabled();
+    const form = createBtn.closest("form") as HTMLFormElement;
+    fireEvent.submit(form);
+    fireEvent.keyDown(screen.getByLabelText("Title"), { key: "Enter", code: "Enter" });
+    fireEvent.submit(form);
+    fireEvent.click(createBtn);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.createRule).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm replace" }));
+    await waitFor(() => expect(api.createRule).toHaveBeenCalledTimes(1));
+  });
+
+  it("warns about an org rule hidden from the list (e.g. by the ecosystem filter)", async () => {
+    nav.query = `project=${P}`;
+    projectRules({
+      effective: [rule({ scope: "org" })],
+      org: [rule(), rule({ id: R3, key: "dart-only", ecosystem: "dart", kind: "executable" })],
+    });
+    render(<StandardsPage />);
+    await screen.findByText("no-print", { selector: "td" });
+    expect(screen.queryByText("dart-only", { selector: "td" })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Key"), { target: { value: "dart-only" } });
+    expect(screen.getByText(/this key exists in the organisation/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "guidance" } });
+    expect(screen.getByText(/removes the tool-confirmed check/i)).toBeInTheDocument();
+  });
+
+  it("project scope: Create is disabled until the org rules have loaded", async () => {
+    nav.query = `project=${P}`;
+    m(api.rules).mockImplementation(() => new Promise(() => {}));
+    render(<StandardsPage />);
+    await waitFor(() => expect(api.rules).toHaveBeenCalled());
+    fireEvent.change(screen.getByLabelText("Key"), { target: { value: "no-print" } });
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Mine" } });
+    fireEvent.change(screen.getByLabelText(/Semgrep YAML/), { target: { value: "pattern: x" } });
+    const btn = screen.getByRole("button", { name: "Create rule" });
+    expect(btn).toBeDisabled();
+    fireEvent.submit(btn.closest("form") as HTMLFormElement);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.createRule).not.toHaveBeenCalled();
+  });
+
   it("no clash warning without a matching key or in org scope", async () => {
     nav.query = `project=${P}`;
     projectRules({ effective: [rule({ scope: "org" })], org: [rule()] });
@@ -369,7 +423,7 @@ describe("rule form", () => {
   it("creates a project guidance rule with project_id", async () => {
     const onCreated = vi.fn();
     m(api.createRule).mockResolvedValue(rule({ kind: "guidance" }));
-    render(<RuleForm projectId={P} onCreated={onCreated} />);
+    render(<RuleForm projectId={P} orgRules={[]} onCreated={onCreated} />);
     fillBasics("use-logging", " Use logging ");
     fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "guidance" } });
     fireEvent.change(screen.getByLabelText("Ecosystem"), { target: { value: "js_ts" } });
