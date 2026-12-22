@@ -8,12 +8,12 @@ import type { Finding } from "@/lib/types";
 
 export const PAGE_SIZE = 50;
 
-const SEVERITIES = ["critical", "high", "medium", "low", "info"];
-const SOURCE_LABEL: Record<string, string> = {
+export const SEVERITIES = ["critical", "high", "medium", "low", "info"];
+export const SOURCE_LABEL: Record<string, string> = {
   tool_confirmed: "Tool-confirmed",
   ai_suspected: "AI-suspected",
 };
-const TRIAGE_LABEL: Record<string, string> = {
+export const TRIAGE_LABEL: Record<string, string> = {
   confirmed: "Triage: confirmed",
   likely_false_positive: "Likely false positive",
   unsure: "Triage: unsure",
@@ -27,8 +27,18 @@ interface Filters {
   source: string;
 }
 
-function label(map: Record<string, string>, value: string): string {
+export function label(map: Record<string, string>, value: string): string {
   return Object.hasOwn(map, value) ? map[value] : value;
+}
+
+export function SourceBadge({ source }: { source: string }) {
+  return <span className={`source source-${source === "ai_suspected" ? "ai" : "tool"}`}>{label(SOURCE_LABEL, source)}</span>;
+}
+
+export function TriageBadge({ triage }: { triage: string }) {
+  return (
+    <span className={`triage${triage === "likely_false_positive" ? " triage-muted" : ""}`}>{label(TRIAGE_LABEL, triage)}</span>
+  );
 }
 
 /**
@@ -41,9 +51,7 @@ function FindingCard({ f }: { f: Finding }) {
     <article data-testid="finding" className={`finding${falsePositive ? " muted" : ""}`}>
       <div className="finding-meta">
         <Badge kind="severity" value={f.severity} />{" "}
-        <span className={`source source-${f.source === "ai_suspected" ? "ai" : "tool"}`}>
-          {label(SOURCE_LABEL, f.source)}
-        </span>{" "}
+        <SourceBadge source={f.source} />{" "}
         <code className="finding-loc">{`${f.path}:${f.start_line}`}</code>{" "}
         <span className="muted">
           {f.tool} · {f.rule_id}
@@ -51,7 +59,7 @@ function FindingCard({ f }: { f: Finding }) {
         {f.triage && (
           <>
             {" "}
-            <span className={`triage${falsePositive ? " triage-muted" : ""}`}>{label(TRIAGE_LABEL, f.triage)}</span>
+            <TriageBadge triage={f.triage} />
           </>
         )}
       </div>
