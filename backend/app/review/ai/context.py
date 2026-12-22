@@ -196,28 +196,68 @@ def redact_patch(patch: str, secret_lines: set[int]) -> str:
     return _redact_patch(patch, secret_lines)[0]
 
 
+# Extra token formats for whole files (``redact_text`` only; the review context keeps
+# ``SECRET_TOKEN_PATTERNS``). Linear time: literal prefixes, single classes, literal dots.
+TEXT_TOKEN_PATTERNS = (
+    re.compile(r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"),  # JWT
+    re.compile(r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}"),
+    re.compile(r"sk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"glpat-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"),
+)
+# scheme://user:password@ (the user may be empty): the userinfo is replaced.
+_URL_CREDENTIALS = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]{0,30}://)[^\s:/@]{0,256}:[^\s/@]{1,256}@")
+# A long base64/hex-looking run; masked when all hex or mixed like random data.
+_BLOB = re.compile(r"[A-Za-z0-9+/_=-]{40,}")
+_HEX = re.compile(r"[0-9a-fA-F]+")
+
+
+def _blob(m: re.Match) -> str:
+    run = m.group(0)
+    if _HEX.fullmatch(run) is not None:
+        return SECRET_TOKEN_MARKER
+    digits = sum(c.isdigit() for c in run)
+    upper = sum("A" <= c <= "Z" for c in run)
+    lower = sum("a" <= c <= "z" for c in run)
+    return SECRET_TOKEN_MARKER if digits >= 2 and upper >= 2 and lower >= 2 else run
+
+
 def redact_text(text: str) -> str:
-    """Redact one whole untrusted text (a source file, not a patch): every line of a private
-    key block (see ``_KeyBlocks``; an END ... PRIVATE KEY line with no BEGIN before it too)
-    and every line that looks like a credential assignment (``_REMOVED_CREDENTIAL``) becomes
-    ``SECRET_LINE_MARKER`` (a trailing CR is kept), then every ``SECRET_TOKEN_PATTERNS``
-    match becomes ``SECRET_TOKEN_MARKER``. Never raises; changes no other function here."""
+    """Redact one whole untrusted text (a source file, not a patch).
+
+    Lines: every line of a private key block (see ``_KeyBlocks``) and every line that looks
+    like a credential assignment (``_REMOVED_CREDENTIAL``) becomes ``SECRET_LINE_MARKER`` (a
+    trailing CR is kept); an END ... PRIVATE KEY line with no BEGIN before it hides itself
+    and every line back to the previous blank line (or the start of the text). Then every
+    ``SECRET_TOKEN_PATTERNS`` and ``TEXT_TOKEN_PATTERNS`` match (JWTs, provider keys), the
+    userinfo of ``scheme://user:pass@`` URLs, and long (40+) base64/hex-looking runs become
+    ``SECRET_TOKEN_MARKER``. Never raises; changes no other function here."""
     if not text:
         return text
     keys = _KeyBlocks()
-    out = []
+    out: list[str] = []
+
+    def masked(line: str) -> str:
+        return SECRET_LINE_MARKER + ("\r" if line.endswith("\r") else "")
+
     for line in text.split("\n"):
         orphan_end = (
             not keys.inside and _PEM_BEGIN.search(line) is None
             and _PEM_END.search(line) is not None
         )
+        if orphan_end:
+            i = len(out) - 1
+            while i >= 0 and out[i].strip() != "":
+                out[i] = masked(out[i])
+                i -= 1
         if keys.secret(line) or orphan_end or _REMOVED_CREDENTIAL.search(line) is not None:
-            line = SECRET_LINE_MARKER + ("\r" if line.endswith("\r") else "")
+            line = masked(line)
         out.append(line)
     s = "\n".join(out)
-    for pattern in SECRET_TOKEN_PATTERNS:
+    for pattern in SECRET_TOKEN_PATTERNS + TEXT_TOKEN_PATTERNS:
         s = pattern.sub(SECRET_TOKEN_MARKER, s)
-    return s
+    s = _URL_CREDENTIALS.sub(lambda m: m.group(1) + SECRET_TOKEN_MARKER + "@", s)
+    return _BLOB.sub(_blob, s)
 
 
 def number_patch(patch: str) -> str:

@@ -12,7 +12,15 @@ import sqlalchemy as sa
 from anthropic import transform_schema
 
 from app.config import Settings
-from app.models import LlmUsage, Project, Snapshot, SnapshotFile, StandardRule
+from app.models import (
+    LlmUsage,
+    Project,
+    PullRequest,
+    PullRequestRevision,
+    Snapshot,
+    SnapshotFile,
+    StandardRule,
+)
 from app.org import get_or_create_default_org
 from app.review.ai import context as ai_context
 from app.review.ai import provider as ai_provider
@@ -415,7 +423,8 @@ def test_unknown_privacy_refused(session, store):
         suggest_standards(session, store, p, SETTINGS, provider_factory=_refuse,
                           now=lambda: NOW)
     assert str(ei.value) == "privacy mode"
-    session.expire(p)
+    session.expire(p)  # drop the unstorable in-memory value before querying
+    assert store.reads == [] and usage_rows(session) == []
 
 
 @pytest.mark.parametrize("settings", [
@@ -552,3 +561,166 @@ def test_autouse_provider_guard_is_active():
     with pytest.raises(AssertionError, match="real provider requested"):
         ai_provider.get_provider(SETTINGS)
     assert ai_context.redact_text is redact_text
+
+
+# --- fix round 1 -----------------------------------------------------------------------
+
+from app.review.reviewer import _guidance_rules  # noqa: E402
+from app.standards import service as standards_service  # noqa: E402
+from app.standards.packs import PACKS  # noqa: E402
+from app.standards.rules import SUGGESTION_EVIDENCE_SEPARATOR  # noqa: E402
+
+
+def pr_snapshot(session, project, store, files, age=-1):
+    """A ready snapshot that a pull request revision points at (a PR head)."""
+    snap = mk_snapshot(session, project, store, files, age=age)
+    pr = PullRequest(
+        organization_id=project.organization_id, project_id=project.id, number=1, title="t",
+        author="a", state="open", draft=False, base_ref="main", head_ref="f",
+        head_repo="fork/r", html_url="https://github.com/a/b/pull/1",
+        latest_head_sha="a" * 40,
+    )
+    session.add(pr)
+    session.flush()
+    session.add(PullRequestRevision(
+        organization_id=project.organization_id, pull_request_id=pr.id, head_sha="a" * 40,
+        base_sha="b" * 40, status="ready", snapshot_id=snap.id,
+    ))
+    session.flush()
+    return snap
+
+
+def test_pack_keys_are_taken_even_when_not_adopted(session, store):
+    p, _ = world(session, store)
+    pack_key = PACKS["python-core"].rules[0].key
+    js_key = PACKS["js_ts-core"].rules[0].key
+    fake = FakeProvider(response([draft(key=pack_key), draft(key=js_key), draft(key="own-rule")]))
+    out = run(session, store, p, fake)
+    assert out.created == 1 and out.dropped["duplicate"] == 2
+    assert [r.key for r in suggested_rows(session, p)] == ["own-rule"]
+
+
+def test_accept_refused_when_org_rule_active(session, store):
+    org = get_or_create_default_org(session)
+    p, _ = world(session, store)
+    # A suggestion pending while the pack holding the same key is adopted.
+    pack_key = PACKS["python-core"].rules[0].key
+    row = mk_rule(session, org.id, p, key=pack_key, status="suggested", origin="suggested",
+                  enabled=False)
+    standards_service.adopt_pack(session, org.id, "python-core", now=NOW)
+    with pytest.raises(standards_service.OrgKeyActive):
+        set_suggestion_status(session, row, accept=True, now=NOW)
+    assert (row.status, row.enabled) == ("suggested", False)
+    # Rejecting is still allowed; a disabled/rejected org rule does not block accepting.
+    set_suggestion_status(session, row, accept=False, now=NOW)
+    assert row.status == "rejected"
+    other = mk_rule(session, org.id, p, key="k-free", status="suggested", origin="suggested",
+                    enabled=False)
+    mk_rule(session, org.id, key="k-free", status="rejected", enabled=False)
+    set_suggestion_status(session, other, accept=True, now=NOW)
+    assert (other.status, other.enabled) == ("active", True)
+
+
+def test_only_import_snapshots_are_sampled(session, store):
+    p = mk_project(session)
+    pr_snapshot(session, p, store, {"app/pr_only.py": code(5, "pr")})
+    with pytest.raises(SuggestFailed) as ei:
+        run(session, store, p, FakeProvider(response([])))
+    assert str(ei.value) == "no source files" and store.reads == []
+    # An older default-branch import is used, never the newer PR head.
+    mk_snapshot(session, p, store, {"app/main.py": code(5, "m")}, age=30)
+    fake = FakeProvider(response([]))
+    run(session, store, p, fake)
+    user = fake.requests[0].user
+    assert "app/main.py" in user and "pr_only" not in user and "f_pr_" not in user
+
+
+def test_redact_text_url_credentials_jwt_provider_keys_and_blobs():
+    pw = "pw" + secrets.token_hex(5)
+    jwt = "eyJ" + secrets.token_hex(8) + "." + "eyJ" + secrets.token_hex(8) + "." + \
+        secrets.token_hex(10)
+    stripe = "sk_" + "live_" + secrets.token_hex(12)
+    restricted = "rk_" + "live_" + secrets.token_hex(12)
+    openai = "sk-" + "proj-" + secrets.token_hex(12)
+    hexblob = secrets.token_hex(24)
+    b64 = "Ab1" + "Cd2" + secrets.token_urlsafe(40)
+    text = "\n".join([
+        f"DB = 'postgres://admin:{pw}@db.example/app'",
+        f"U = 'https://:{pw}x@h'",
+        f"t = '{jwt}'",
+        f"s = ['{stripe}', '{restricted}', '{openai}']",
+        f"h = '{hexblob}'",
+        f"b = '{b64}'",
+        "from app.components.user_profile_card_container import widget_factory_v",
+        "path = 'src/components/UserProfileCardContainerIndex.tsx'",
+    ])
+    out = redact_text(text)
+    for raw in (pw, jwt, stripe, restricted, openai, hexblob, b64):
+        assert raw not in out
+    assert "postgres://" + SECRET_TOKEN_MARKER + "@db.example/app" in out
+    assert out.split("\n")[-2:] == text.split("\n")[-2:]  # ordinary code kept
+
+
+def test_redact_text_orphan_end_masks_back_to_blank_line():
+    body = secrets.token_hex(10)
+    end = "-----END " + "EC PRIVATE KEY-----"
+    out = redact_text("\n".join(["keep = 1", "", body, body + "x", end, "after = 2"]))
+    assert out.split("\n") == ["keep = 1", "", SECRET_LINE_MARKER, SECRET_LINE_MARKER,
+                               SECRET_LINE_MARKER, "after = 2"]
+    out = redact_text("\n".join([body, end]))
+    assert out.split("\n") == [SECRET_LINE_MARKER, SECRET_LINE_MARKER]
+
+
+def test_secret_named_and_hidden_files_never_sampled_or_listed(session, store):
+    secret = "tok" + secrets.token_hex(8)
+    bad = {
+        "app/secrets.py", "app/secret.py", "config/credentials.py", "app/local_settings.py",
+        "app/settings.local.py", "app/.hidden.py", ".env", "deploy/id_rsa", "certs/server.pem",
+        "node_modules/x/index.js", "vendor/lib.py", ".git/config", "app/.cache/x.py",
+    }
+    files = {path: f"value = '{secret}'  # {path}\n" + code(30) for path in bad}
+    files["app/main.py"] = code(3)
+    p, _ = world(session, store, files=files)
+    fake = FakeProvider(response([]))
+    run(session, store, p, fake)
+    user = fake.requests[0].user
+    assert secret not in user
+    for path in bad:
+        assert path not in user, path
+    assert "app/main.py" in user
+
+
+def test_pending_suggestions_count_against_the_limit(session, store):
+    org = get_or_create_default_org(session)
+    p, _ = world(session, store)
+    for i in range(6):
+        mk_rule(session, org.id, p, key=f"pending-{i}", status="suggested",
+                origin="suggested", enabled=False)
+    mk_rule(session, org.id, p, key="was-rejected", status="rejected", origin="suggested",
+            enabled=False)  # not pending
+    fake = FakeProvider(response([draft(key=f"new-{i}") for i in range(5)]))
+    out = run(session, store, p, fake)
+    assert out.created == 2 and out.dropped["over_limit"] == 3
+    for i in range(2):
+        mk_rule(session, org.id, p, key=f"more-{i}", status="suggested", origin="suggested",
+                enabled=False)
+    fake2 = FakeProvider(response([draft(key="another")]))
+    with pytest.raises(SuggestFailed) as ei:
+        run(session, store, p, fake2)
+    assert str(ei.value) == "too many pending suggestions"
+    assert fake2.factory_calls == 0
+
+
+def test_review_prompt_never_gets_the_evidence_line(session, store):
+    org = get_or_create_default_org(session)
+    p, _ = world(session, store)
+    run(session, store, p, FakeProvider(response([draft()])))
+    (row,) = suggested_rows(session, p)
+    assert row.guidance.endswith(SUGGESTION_EVIDENCE_SEPARATOR + "app/main.py annotates every "
+                                 "function")
+    set_suggestion_status(session, row, accept=True, now=NOW)
+    plain = "Do it.\n\nEvidence: owner wrote this"
+    mk_rule(session, org.id, p, key="custom-one", guidance=plain)
+    got = {g.key: g.guidance for g in _guidance_rules(session, p, SETTINGS)}
+    assert got["use-type-hints"] == "Annotate function parameters and return values."
+    assert got["custom-one"] == plain  # only suggested rows are stripped

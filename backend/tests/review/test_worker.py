@@ -1985,6 +1985,21 @@ def test_suggest_job_unexpected_error_retries(sf, store, monkeypatch):
     assert (job.status, job.last_error) == ("queued", "RuntimeError")
 
 
+def test_suggest_job_is_not_reclaimed_after_a_lost_lease(sf, store, monkeypatch):
+    # A worker died mid-call: re-running would repeat the AI spend whose usage row was
+    # rolled back with the dead worker's transaction.
+    queue_suggest(sf, store)
+    with sf() as s:
+        job = s.scalars(sa.select(Job)).one()
+        job.status, job.attempts, job.locked_at = "running", 1, NOW - timedelta(hours=1)
+        s.commit()
+    fake = use_fake_provider(monkeypatch)
+    out, _ = run(sf, store)
+    assert out is False and fake.factory_calls == 0
+    job = job_of(sf, "suggest_standards")
+    assert (job.status, job.last_error) == ("failed", "interrupted")
+
+
 def test_suggest_job_lease_lost_discards_work(sf, store, monkeypatch):
     from app import worker
     from app.standards.suggest import suggest_standards as real

@@ -356,7 +356,9 @@ def _handle_post(session, claim, store, make_api, fetcher, token, settings):
 
 def _handle_suggest(session, claim, store, make_api, fetcher, token, settings):
     """Draft suggested guidance standards for a project (suggest_standards). Uses no GitHub
-    API and no token. Every gate (privacy, enabled, snapshot, budget) is re-checked by
+    API and never uses the token (like every job, it still only runs when GITHUB_TOKEN is
+    set: _run_handler checks it first). Not re-claimed after a lost lease (NO_RECLAIM_KINDS):
+    a re-run would repeat the AI call. Every gate (privacy, enabled, snapshot, budget) is re-checked by
     suggest_standards; its fixed failures, provider failures included, end the job as
     ``failed`` with that fixed string and no retry (the usage row of a failed call is kept).
     Only unexpected errors (database, ...) propagate to the shared classification.

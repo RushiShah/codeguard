@@ -40,6 +40,9 @@ KEY_RE = re.compile("^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]$")
 TITLE_MAX = 120
 GUIDANCE_MAX = 1500
 WHY_MAX = 500
+# AI-drafted suggestions keep their one-line evidence after this separator in ``guidance``;
+# the review strips it again before the guidance reaches a prompt.
+SUGGESTION_EVIDENCE_SEPARATOR = "\n\nEvidence: "
 SEMGREP_YAML_MAX = 8000
 
 # Semgrep language names accepted in ``languages``. ``dart`` stays until Task 5's live

@@ -57,6 +57,11 @@ class NotASuggestion(Exception):
     """Accept/reject on a rule whose status is not ``suggested``."""
 
 
+class OrgKeyActive(Exception):
+    """Accepting a project suggestion whose key is an active organisation rule: the
+    suggestion would silently replace that rule for the project."""
+
+
 @dataclass(frozen=True)
 class AdoptResult:
     created: int
@@ -353,6 +358,17 @@ def set_suggestion_status(
 ) -> StandardRule:
     if row.status != "suggested":
         raise NotASuggestion()
+    if accept and row.project_id is not None:
+        clash = session.scalar(
+            select(StandardRule.id).where(
+                StandardRule.organization_id == row.organization_id,
+                StandardRule.project_id.is_(None),
+                StandardRule.key == row.key,
+                StandardRule.status == "active",
+            ).limit(1)
+        )
+        if clash is not None:
+            raise OrgKeyActive()
     row.status = "active" if accept else "rejected"
     row.enabled = accept
     row.updated_at = now
@@ -517,6 +533,7 @@ __all__ = [
     "NotActive",
     "KeyExists",
     "NotASuggestion",
+    "OrgKeyActive",
     "RuleError",
     "adopt_pack",
     "create_rule",

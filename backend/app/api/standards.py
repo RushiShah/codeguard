@@ -340,6 +340,8 @@ def _decide(rule_id: uuid.UUID, session: Session, accept: bool) -> StandardRule:
             service.set_suggestion_status(session, row, accept=accept, now=_now())
         except service.NotASuggestion:
             raise HTTPException(status_code=409, detail="not a suggestion") from None
+        except service.OrgKeyActive:
+            raise HTTPException(status_code=409, detail="key exists at org level") from None
     return row
 
 
@@ -414,7 +416,9 @@ def queue_suggestions(
 
     404 "Project not found"; 409, checked in this order: "privacy mode" (the project is not
     ``full_ai``), "not enabled" (no ``ai_provider`` or standards off), "no snapshot" (no
-    ready snapshot), "suggestion in progress" (a job for this project is queued or running).
+    ready snapshot), "no source files" (no default-branch import snapshot: only pull request
+    snapshots), "too many pending suggestions" (``MAX_RULES`` already wait for the owner),
+    "suggestion in progress" (a job for this project is queued or running).
     The job re-checks every gate when it runs."""
     project = _get_project(session, project_id)
     if project.privacy_mode != "full_ai":
@@ -423,6 +427,10 @@ def queue_suggestions(
         raise HTTPException(status_code=409, detail="not enabled")
     if suggest.latest_snapshot(session, project) is None:
         raise HTTPException(status_code=409, detail="no snapshot")
+    if suggest.latest_import_snapshot(session, project) is None:
+        raise HTTPException(status_code=409, detail="no source files")
+    if suggest.pending_suggestions(session, project) >= suggest.MAX_RULES:
+        raise HTTPException(status_code=409, detail="too many pending suggestions")
     with _tx(session):
         job = enqueue(
             session, "suggest_standards", suggest_dedupe_key(project.id),

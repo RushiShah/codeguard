@@ -65,7 +65,7 @@ from app.review.index.types import clean_text
 from app.review.tools.runner import expected_tool_names
 from app.review.verdict import FindingSummary, ToolRunSummary, compute_recommendation
 from app.standards import service as standards_service
-from app.standards.rules import validate_rule_fields
+from app.standards.rules import SUGGESTION_EVIDENCE_SEPARATOR, validate_rule_fields
 
 log = logging.getLogger(__name__)
 
@@ -220,7 +220,13 @@ def _guidance_rules(
             skipped += 1
             continue
         if rule.kind == "guidance" and rule.guidance:
-            out.append(GuidanceRule(rule.key, rule.severity, rule.guidance))
+            text = rule.guidance
+            if row.origin == "suggested":
+                # The draft's evidence line is for the owner, not the review prompt.
+                head, sep, _ = text.rpartition(SUGGESTION_EVIDENCE_SEPARATOR)
+                if sep and head.strip():
+                    text = head.strip()
+            out.append(GuidanceRule(rule.key, rule.severity, text))
     if skipped:
         log.info("standards: guidance rules skipped=%d", skipped)
     return select_standards(out)

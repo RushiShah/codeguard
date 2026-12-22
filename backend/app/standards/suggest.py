@@ -6,23 +6,29 @@ organisation's adopted packs; it never calls a model.
 ``suggest_standards`` (the ``suggest_standards`` job) is opt-in and privacy-gated. Gates,
 checked before any snapshot file is read or the provider factory is called: a project whose
 privacy mode is not ``full_ai`` (``tools_only`` or unknown: fail closed), a blank
-``ai_provider`` or ``standards_enabled`` off, no ready snapshot, the monthly token cap.
+``ai_provider`` or ``standards_enabled`` off, no ready snapshot, ``MAX_RULES`` suggestions
+already pending, the monthly token cap, and no default-branch import snapshot (one that no
+pull request revision points at; PR head snapshots are never sampled).
 
 What leaves the machine (the user message, one per call, wrapped in a fresh random
-boundary like the review context): the snapshot's file tree (paths only, sorted, at most
-``MAX_TREE``) and up to ``MAX_FILES`` source files of the dominant ecosystem (see
-``select_files``), each redacted (``context.redact_text``: key blocks, credential-looking
-assignments, well-known token formats) and cut to ``MAX_FILE_CHARS``. The whole message is
-kept within ``ai_max_input_chars`` by dropping files, then tree entries, from the tail.
-Nothing else: no repository name, no ids, no stored rules.
+boundary like the review context): the import snapshot's file tree (paths only, sorted,
+filtered like the sampled files, at most ``MAX_TREE``) and up to ``MAX_FILES`` source files
+of the dominant ecosystem (see ``select_files``), each redacted (``context.redact_text``:
+key blocks, credential-looking assignments, URL credentials, JWTs, provider keys, long
+base64/hex runs, well-known token formats) and cut to ``MAX_FILE_CHARS``. Files whose
+names commonly hold secrets are never sampled or listed. The whole message is kept within
+``ai_max_input_chars`` by dropping files, then tree entries, from the tail. Nothing else:
+no repository name, no ids, no stored rules.
 
 Every draft is untrusted: cleaned and token-redacted, its key slugified, validated with
 ``validate_rule_fields`` as a ``guidance`` rule (never executable), its ``why_from_code``
 must cite a path of a sampled source file, keys already used at the organisation or project
-level (any status) are skipped, and at most ``MAX_RULES`` are kept. Kept drafts are stored
-as project rows ``status="suggested"``, ``origin="suggested"``, ``enabled=False``: they act
-only once the owner accepts them. Fixed failures raise ``SuggestFailed`` whose text is a
-fixed string; a provider failure is recorded in ``llm_usage`` (``error``) first.
+level (any status) or by any starter pack are skipped, and at most ``MAX_RULES`` minus the
+pending suggestions are kept. Kept drafts are stored as project rows
+``status="suggested"``, ``origin="suggested"``, ``enabled=False``: they act only once the
+owner accepts them (and accepting one whose key is active at organisation level is refused).
+Fixed failures raise ``SuggestFailed`` whose text is a fixed string; a provider failure is
+recorded in ``llm_usage`` (``error``) first.
 
 Flushes only; the caller owns the transaction.
 """
@@ -43,14 +49,26 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.ingestion.store import SnapshotStore
-from app.models import LlmUsage, Project, Snapshot, SnapshotFile, StandardRule
+from app.models import (
+    LlmUsage,
+    Project,
+    PullRequestRevision,
+    Snapshot,
+    SnapshotFile,
+    StandardRule,
+)
 from app.review import reviewer
 from app.review.ai import provider as ai_provider
 from app.review.ai.context import PREAMBLE, _Sanitizer, redact_text
 from app.review.ai.types import LLMError, LLMProvider, LLMRequest
 from app.review.index.types import clean_text
 from app.standards.packs import PACKS
-from app.standards.rules import ECOSYSTEMS, WHY_MAX, validate_rule_fields
+from app.standards.rules import (
+    ECOSYSTEMS,
+    SUGGESTION_EVIDENCE_SEPARATOR,
+    WHY_MAX,
+    validate_rule_fields,
+)
 from app.standards.service import _is_key_violation
 
 log = logging.getLogger(__name__)
@@ -62,7 +80,6 @@ MAX_FILES = 12
 MAX_FILE_CHARS = 4000
 MAX_FILE_BYTES = 20 * 1024
 PATH_MAX = 300
-EVIDENCE_PREFIX = "Evidence: "
 _MODEL_MAX = 64
 _PROVIDER_MAX = 32
 
@@ -81,6 +98,12 @@ _VENDOR_DIRS = frozenset({
     "bower_components", "dist", "build", "out", "coverage", "target",
 })
 _GENERATED_DIRS = frozenset({"generated", "__generated__", "gen", "migrations"})
+# Files that commonly hold secrets: never sampled, never listed in the tree.
+_SECRET_NAME = re.compile(
+    r"^(?:secrets?|credentials?)(?:\..*)?$|^local_settings\.py$|\.local(?:\.|$)"
+    r"|^id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$"
+    r"|\.(?:pem|key|p12|pfx|jks|keystore|crt|cer|der|kdbx|ovpn)$"
+)
 _GENERATED_SUFFIXES = (
     ".g.dart", ".freezed.dart", ".pb.dart", ".pbjson.dart", ".mocks.dart",
     "_pb2.py", "_pb2_grpc.py", ".d.ts",
@@ -171,6 +194,35 @@ def latest_snapshot(session: Session, project: Project) -> Snapshot | None:
     ).first()
 
 
+def latest_import_snapshot(session: Session, project: Project) -> Snapshot | None:
+    """The latest ready snapshot that no pull request revision points at: a default-branch
+    import, never a PR head (which can carry unreviewed contributor content)."""
+    return session.scalars(
+        select(Snapshot)
+        .where(
+            Snapshot.project_id == project.id,
+            Snapshot.organization_id == project.organization_id,
+            Snapshot.status == "ready",
+            ~select(PullRequestRevision.id)
+            .where(PullRequestRevision.snapshot_id == Snapshot.id)
+            .exists(),
+        )
+        .order_by(Snapshot.created_at.desc(), Snapshot.id)
+        .limit(1)
+    ).first()
+
+
+def pending_suggestions(session: Session, project: Project) -> int:
+    """The project's rows still waiting for the owner (``status="suggested"``)."""
+    return len(session.scalars(
+        select(StandardRule.id).where(
+            StandardRule.organization_id == project.organization_id,
+            StandardRule.project_id == project.id,
+            StandardRule.status == "suggested",
+        )
+    ).all())
+
+
 def _stack_ecosystems(snapshot: Snapshot | None) -> list[str]:
     if snapshot is None or not isinstance(snapshot.stack, dict):
         return []
@@ -214,7 +266,10 @@ def _ecosystem_of(path: str) -> str | None:
 
 
 def _excluded(path: str) -> bool:
-    """Tests, vendored or build output, generated code and hidden directories."""
+    """Tests, vendored or build output, generated code, hidden directories and files, and
+    file names that commonly hold secrets (``secrets.*``, ``credentials.*``,
+    ``local_settings.py``, ``*.local.*``, ``id_rsa``, ``*.pem``, ...). Used for the sampled
+    files and for the tree alike."""
     parts = path.split("/")
     for d in parts[:-1]:
         low = d.lower()
@@ -224,6 +279,8 @@ def _excluded(path: str) -> bool:
     name = parts[-1]
     low = name.lower()
     stem = low.rsplit(".", 1)[0]
+    if low.startswith(".") or _SECRET_NAME.search(low) is not None:
+        return True
     if low.startswith("test_") or stem.endswith("_test") or low == "conftest.py":
         return True
     if ".test." in low or ".spec." in low or name.endswith("Test.php"):
@@ -310,7 +367,7 @@ def _build_sample(
     if not files:
         raise SuggestFailed("no source files")
 
-    all_paths = sorted(r.path for r in rows)
+    all_paths = sorted(r.path for r in rows if not _excluded(r.path))
     tree = [clean(p, PATH_MAX) for p in all_paths[:MAX_TREE]]
     cap = max(0, int(settings.ai_max_input_chars))
 
@@ -355,7 +412,8 @@ def _cites(why: str, paths: list[str]) -> bool:
 
 
 def _validate_drafts(
-    data: dict, *, ecosystem: str, paths: list[str], taken: set[str], boundary: str
+    data: dict, *, ecosystem: str, paths: list[str], taken: set[str], boundary: str,
+    limit: int = MAX_RULES,
 ) -> tuple[list, dict]:
     """(validated rules to store, drop counts); ``ValueError`` when the reply has no list."""
     items = data.get("rules") if isinstance(data, dict) else None
@@ -384,7 +442,7 @@ def _validate_drafts(
                 kind="guidance",
                 ecosystem=ecosystem,
                 severity=item["severity"],
-                guidance=f"{guidance}\n\n{EVIDENCE_PREFIX}{why}" if guidance else "",
+                guidance=f"{guidance}{SUGGESTION_EVIDENCE_SEPARATOR}{why}" if guidance else "",
                 semgrep_yaml=None,
             )
         except ValueError:  # RuleError included
@@ -399,7 +457,7 @@ def _validate_drafts(
         if rule.key in seen:
             dropped["duplicate"] += 1
             continue
-        if len(kept) >= MAX_RULES:
+        if len(kept) >= limit:
             dropped["over_limit"] += 1
             continue
         seen.add(rule.key)
@@ -408,12 +466,16 @@ def _validate_drafts(
 
 
 def _taken_keys(session: Session, project: Project) -> set[str]:
-    return set(session.scalars(
+    """Keys a suggestion may not use: every organisation and project row (any status) and
+    every starter-pack key, adopted or not (a later adoption must never be shadowed)."""
+    keys = set(session.scalars(
         select(StandardRule.key).where(
             StandardRule.organization_id == project.organization_id,
             or_(StandardRule.project_id.is_(None), StandardRule.project_id == project.id),
         )
     ))
+    keys.update(r.key for pack in PACKS.values() for r in pack.rules)
+    return keys
 
 
 # ---------------------------------------------------------------- the job
@@ -434,11 +496,16 @@ def suggest_standards(
     if not (settings.ai_provider or "").strip() or not settings.standards_enabled:
         raise SuggestFailed("not enabled")
     at = (now or _utcnow)()
-    snapshot = latest_snapshot(session, project)
-    if snapshot is None:
+    if latest_snapshot(session, project) is None:
         raise SuggestFailed("no snapshot")
+    room = MAX_RULES - pending_suggestions(session, project)
+    if room <= 0:
+        raise SuggestFailed("too many pending suggestions")
     if reviewer.tokens_this_month(session, at) >= settings.ai_monthly_token_cap:
         raise SuggestFailed("budget exceeded")
+    snapshot = latest_import_snapshot(session, project)
+    if snapshot is None:
+        raise SuggestFailed("no source files")  # only pull request snapshots
     sample = _build_sample(session, store, snapshot, settings)
 
     make = provider_factory if provider_factory is not None else ai_provider.get_provider
@@ -476,7 +543,7 @@ def suggest_standards(
     try:
         rules, dropped = _validate_drafts(
             resp.data, ecosystem=sample.ecosystem, paths=sample.paths,
-            taken=_taken_keys(session, project), boundary=sample.boundary,
+            taken=_taken_keys(session, project), boundary=sample.boundary, limit=room,
         )
     except ValueError:
         raise SuggestFailed("ai: bad_output") from None

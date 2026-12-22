@@ -641,3 +641,38 @@ def test_suggested_project_rules_listed_by_status(api, session, org):
         ("sug-a", "suggested", False)]
     assert api.get(f"/standards?project_id={p.id}&include=effective").json()[0]["key"] == (
         "active-a")
+
+
+# ---- Task 7 fix round 1 ----
+
+
+def test_accept_refused_when_org_rule_active_409(api, session, org):
+    p = mk_project(session)
+    pack_key = PACKS["python-core"].rules[0].key
+    row = mk_rule(session, org.id, p, key=pack_key, status="suggested", origin="suggested",
+                  enabled=False)
+    api.post("/standards/packs/python-core/adopt")
+    r = api.post(f"/standards/{row.id}/accept")
+    assert r.status_code == 409 and r.json() == {"detail": "key exists at org level"}
+    session.refresh(row)
+    assert (row.status, row.enabled) == ("suggested", False)
+    assert api.post(f"/standards/{row.id}/reject").json()["status"] == "rejected"
+
+
+def test_suggest_route_needs_import_snapshot_and_room(api, session, org, ai_on):
+    from tests.standards.test_suggest import DictStore, pr_snapshot
+
+    p = mk_project(session)
+    pr_snapshot(session, p, DictStore(), {})
+    r = api.post(f"/projects/{p.id}/standards/suggest")
+    assert r.status_code == 409 and r.json() == {"detail": "no source files"}
+    mk_snapshot(session, p, ["python"], age=30)
+    for i in range(8):
+        mk_rule(session, org.id, p, key=f"pend-{i}", status="suggested", origin="suggested",
+                enabled=False)
+    r = api.post(f"/projects/{p.id}/standards/suggest")
+    assert r.status_code == 409 and r.json() == {"detail": "too many pending suggestions"}
+    assert _jobs(session) == []
+    session.query(StandardRule).filter_by(key="pend-0").one().status = "rejected"
+    session.flush()
+    assert api.post(f"/projects/{p.id}/standards/suggest").status_code == 202
