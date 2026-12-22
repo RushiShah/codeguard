@@ -1,6 +1,6 @@
 # Plan 4 — Whole-codebase scan and report (design)
 
-Status: approved by owner's delegation ("Go with your recommendation", 2026-12-22). Spec parent: `2026-11-23-ai-codeguard-design.md` (G2, G5, §7 "legacy debt only in codebase scans", §9 phase 4).
+Status: implemented in Plan 4. Approved by owner's delegation ("Go with your recommendation", 2026-12-22). Spec parent: `2026-11-23-ai-codeguard-design.md` (G2, G5, §7 "legacy debt only in codebase scans", §9 phase 4).
 
 ## 1. Intent
 

@@ -1005,6 +1005,10 @@ status goes `queued` -> `running` -> `ready` or `failed`; `ai_status` says what 
 | GET | `/scans/{id}/findings` | `severity`, `source`, `tool`, `q`, `include_false_positives`, `limit` (max 200), `offset`; returns `{items, total}` |
 | GET | `/scans/{id}/export.md` | Markdown report, `text/markdown; charset=utf-8`, `nosniff` |
 
+Scan jobs run only in the worker (`python -m app.worker`), which exits unless `GITHUB_TOKEN` is set, so a
+worker with `GITHUB_TOKEN` set must be running; without it a scan stays `queued`. The dashboard has
+Scans and Scan report screens for all of this (see the [frontend README](../frontend/README.md)).
+
 Everything is organisation-scoped: an unknown or foreign id is 404. Ordering is severity, then
 confidence, then tool-confirmed before AI-suspected, then hotspot rank, path and line.
 Counts are computed when read; findings the AI triaged as `likely_false_positive` are left
@@ -1058,6 +1062,6 @@ filename comes from the scan id, never from user data.
 ## Dashboard
 
 A local web UI lives in [`../frontend`](../frontend/README.md): inbox, PR review with
-guarded posting, projects and standards. Start this backend on `127.0.0.1:8000`, then
+guarded posting, projects (ZIP upload, snapshots, scan button), codebase scans and standards. Start this backend on `127.0.0.1:8000`, then
 `cd frontend && npm install && npm run dev` and open <http://localhost:3000>. Setup,
 security model and limits are in the frontend README.
