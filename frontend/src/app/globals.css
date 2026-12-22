@@ -85,3 +85,30 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .marker { display: inline-block; margin-right: 0.5rem; font-size: 0.75rem; color: var(--muted); }
 .muted { color: var(--muted); }
 .poll-list { list-style: none; padding: 0; display: flex; gap: 1rem; flex-wrap: wrap; }
+
+.review-header { margin-bottom: 1rem; }
+.review-title { margin: 0.25rem 0; overflow-wrap: anywhere; }
+.reasons { margin: 0.25rem 0 0.5rem; padding-left: 1.25rem; }
+.banner { border: 1px solid var(--border); background: var(--surface); padding: 0.5rem 0.75rem; border-radius: 6px; margin: 0.5rem 0; }
+.banner-warn { border-color: var(--sev-medium); background: #fffbeb; }
+.ai-box { border: 1px dashed var(--muted); background: var(--surface); padding: 0.5rem 0.75rem; border-radius: 6px; margin: 0.5rem 0; }
+.ai-box h2 { font-size: 0.9rem; margin: 0; color: var(--muted); }
+.revision-bar { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin: 0.5rem 0; }
+.posting-slot { border: 1px dashed var(--border); padding: 0.5rem 0.75rem; border-radius: 6px; margin: 1rem 0; }
+.filters { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.5rem; }
+.finding-group h3 { font-size: 0.95rem; margin: 1rem 0 0.25rem; }
+.finding { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.75rem; margin: 0.5rem 0; }
+.finding.muted { opacity: 0.7; }
+.finding-title { margin: 0.25rem 0; overflow-wrap: anywhere; }
+.finding-loc { overflow-wrap: anywhere; }
+.source { font-size: 0.75rem; font-weight: 600; }
+.source-ai { color: var(--sev-medium); }
+.triage { font-size: 0.75rem; border: 1px solid var(--border); border-radius: 999px; padding: 0 0.4rem; }
+.triage-muted { color: var(--muted); }
+.snippet { background: var(--bg); border: 1px solid var(--border); padding: 0.4rem; border-radius: 4px; font-size: 0.85rem; }
+.files-table { width: 100%; border-collapse: collapse; background: var(--surface); }
+.files-table th, .files-table td { text-align: left; padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--border); }
+.files-table .truncate { display: inline-block; max-width: 40rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.files-table .add { color: var(--sev-low); }
+.files-table .del { color: var(--sev-critical); }
+.tool-runs { list-style: none; padding: 0; }
