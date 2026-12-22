@@ -29,8 +29,10 @@ from app.main import app
 from app.review.ai.types import LLMResponse
 from app.review.github_api import GitHubApi
 from app.review.reviewer import review_revision as real_review_revision
+from app.review.tools.runner import _with_standards
 from app.review.tools.runner import run_tools as real_run_tools
 from app.review.tools.types import ContainerResult
+from app.standards.packs import PACKS
 
 from .ai.conftest import FakeProvider
 
@@ -227,7 +229,7 @@ def test_e2e_standards_adopt_override_review(env):
     rid_a = review_project(client, drain, new_project(client, REPO_A))
     [call_a] = fake_run.calls
     assert call_a["dir"] is None and call_a["files"] == {}
-    assert "--config" not in call_a["args"] or "/standards" not in call_a["args"]
+    assert "/standards" not in call_a["args"]  # no standards config, mount or path
     [req_a] = fake.requests
     assert "Project standards" not in req_a.system
     findings_a = client.get(f"/revisions/{rid_a}/findings").json()
@@ -239,7 +241,8 @@ def test_e2e_standards_adopt_override_review(env):
 
     # --- Adopt the pack through the API, then override two rules for project B.
     r = client.post("/standards/packs/python-core/adopt")
-    assert r.status_code == 200 and r.json() == {"created": 7, "skipped": 0}
+    assert r.status_code == 200
+    assert r.json() == {"created": len(PACKS["python-core"].rules), "skipped": 0}
     pid_b = new_project(client, REPO_B)
     over = f"/projects/{pid_b}/standards/override"
     assert client.post(over, json={"key": PRINT_RULE, "severity": "high"}).status_code == 200
@@ -259,7 +262,8 @@ def test_e2e_standards_adopt_override_review(env):
     [call] = fake_run.calls
     assert call["dir"] is not None and not call["dir"].exists()  # removed after the run
     assert set(call["files"]) == {"no-bare-except.yml", PRINT_RULE + ".yml"}
-    assert "--config" in call["args"] and "/standards" in call["args"]
+    # The run's args are project A's plus exactly the standards config, before "/src".
+    assert call["args"] == _with_standards(call_a["args"], ("--config", "/standards"))
     printed = yaml.safe_load(call["files"][PRINT_RULE + ".yml"])["rules"][0]
     assert printed["metadata"]["severity"] == "high"  # the project's override, canonical file
 

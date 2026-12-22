@@ -1,7 +1,7 @@
 """Standards suggestions: deterministic pack recommendations and AI-drafted guidance rules.
 
-``recommend_packs`` reads only the project's latest ready snapshot's ``stack`` and the
-organisation's adopted packs; it never calls a model.
+``recommend_packs`` reads only the ``stack`` of the project's latest default-branch import
+snapshot (never a PR head) and the organisation's adopted packs; it never calls a model.
 
 ``suggest_standards`` (the ``suggest_standards`` job) is opt-in and privacy-gated. Gates,
 checked before any snapshot file is read or the provider factory is called: a project whose
@@ -52,7 +52,6 @@ from app.ingestion.store import SnapshotStore
 from app.models import (
     LlmUsage,
     Project,
-    PullRequestRevision,
     Snapshot,
     SnapshotFile,
     StandardRule,
@@ -69,7 +68,7 @@ from app.standards.rules import (
     WHY_MAX,
     validate_rule_fields,
 )
-from app.standards.service import _is_key_violation
+from app.standards.service import _is_key_violation, latest_import_snapshot
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +100,7 @@ _GENERATED_DIRS = frozenset({"generated", "__generated__", "gen", "migrations"})
 # Files that commonly hold secrets: never sampled, never listed in the tree.
 _SECRET_NAME = re.compile(
     r"^(?:secrets?|credentials?)(?:\..*)?$|^local_settings\.py$|\.local(?:\.|$)"
+    r"|^wp-config(?:-[\w-]+)?\.php$"
     r"|^id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$"
     r"|\.(?:pem|key|p12|pfx|jks|keystore|crt|cer|der|kdbx|ovpn)$"
 )
@@ -194,24 +194,6 @@ def latest_snapshot(session: Session, project: Project) -> Snapshot | None:
     ).first()
 
 
-def latest_import_snapshot(session: Session, project: Project) -> Snapshot | None:
-    """The latest ready snapshot that no pull request revision points at: a default-branch
-    import, never a PR head (which can carry unreviewed contributor content)."""
-    return session.scalars(
-        select(Snapshot)
-        .where(
-            Snapshot.project_id == project.id,
-            Snapshot.organization_id == project.organization_id,
-            Snapshot.status == "ready",
-            ~select(PullRequestRevision.id)
-            .where(PullRequestRevision.snapshot_id == Snapshot.id)
-            .exists(),
-        )
-        .order_by(Snapshot.created_at.desc(), Snapshot.id)
-        .limit(1)
-    ).first()
-
-
 def pending_suggestions(session: Session, project: Project) -> int:
     """The project's rows still waiting for the owner (``status="suggested"``)."""
     return len(session.scalars(
@@ -234,8 +216,9 @@ def _stack_ecosystems(snapshot: Snapshot | None) -> list[str]:
 
 def recommend_packs(session: Session, project: Project) -> list[PackRecommendation]:
     """One recommendation per detected ecosystem whose pack has no rule at the organisation
-    level yet (in ``PACKS`` order); empty without a ready snapshot."""
-    ecosystems = set(_stack_ecosystems(latest_snapshot(session, project)))
+    level yet (in ``PACKS`` order); empty without a default-branch import snapshot (a PR
+    head snapshot never drives recommendations)."""
+    ecosystems = set(_stack_ecosystems(latest_import_snapshot(session, project)))
     if not ecosystems:
         return []
     adopted = set(session.scalars(

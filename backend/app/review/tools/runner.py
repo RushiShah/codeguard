@@ -519,20 +519,32 @@ def _inside(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
 
 
+def _overlaps(a: Path, b: Path) -> bool:
+    """Same directory, or one inside the other (either way)."""
+    return _inside(a, b) or _inside(b, a)
+
+
 def _write_standards(
     session: Session, store: SnapshotStore, revision: PullRequestRevision, settings: Settings
 ) -> Path | None:
     """This run's standards directory, or None when there is nothing to apply. ValueError
-    for an unusable ``standards_tmp_dir`` (one inside the snapshot store included)."""
+    for an unusable ``standards_tmp_dir``: one inside the snapshot store, or overlapping the
+    bundled rules directory (the same, a parent or a child of it).
+
+    The ecosystem filter uses the revision's own snapshot (the PR head being scanned)."""
     parent = resolve_standards_tmp_dir(settings).resolve()
     store_root = getattr(store, "root", None)
     if isinstance(store_root, Path) and _inside(parent, store_root.resolve()):
         raise ValueError("standards_tmp_dir overlaps the snapshot store")
+    if _overlaps(parent, resolve_rules_dir(settings).resolve()):
+        raise ValueError("standards_tmp_dir overlaps the rules directory")
     pr = session.get(PullRequest, revision.pull_request_id)
     project = session.get(Project, pr.project_id) if pr is not None else None
     if project is None or project.organization_id != revision.organization_id:
         return None
-    return write_standards_dir(session, project, parent, settings=settings)
+    return write_standards_dir(
+        session, project, parent, settings=settings, snapshot_id=revision.snapshot_id
+    )
 
 
 def _remove_standards(path: Path) -> None:

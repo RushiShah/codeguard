@@ -22,7 +22,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Project, Snapshot, StandardRule
+from app.models import Project, PullRequestRevision, Snapshot, StandardRule
 from app.standards.packs import get_pack
 from app.standards.rules import (
     RuleError,
@@ -112,22 +112,46 @@ def _is_key_violation(exc: IntegrityError) -> bool:
 # ---------------------------------------------------------------- effective rules
 
 
-def detected_ecosystems(session: Session, project: Project) -> set[str] | None:
-    """Ecosystems of the project's latest ready snapshot, or None when unknown/empty.
-
-    A snapshot whose ecosystems are all unknown to the rules (for example ``["go"]``) is
-    NOT treated as empty: it filters out every rule, because no rule ecosystem matches.
-    """
-    snap = session.scalars(
+def latest_import_snapshot(session: Session, project: Project) -> Snapshot | None:
+    """The latest ready snapshot that no pull request revision points at: a default-branch
+    import, never a PR head (which can carry unreviewed contributor content)."""
+    return session.scalars(
         select(Snapshot)
         .where(
             Snapshot.project_id == project.id,
             Snapshot.organization_id == project.organization_id,
             Snapshot.status == "ready",
+            ~select(PullRequestRevision.id)
+            .where(PullRequestRevision.snapshot_id == Snapshot.id)
+            .exists(),
         )
         .order_by(Snapshot.created_at.desc(), Snapshot.id)
         .limit(1)
     ).first()
+
+
+def detected_ecosystems(
+    session: Session, project: Project, *, snapshot_id: uuid.UUID | None = None
+) -> set[str] | None:
+    """Ecosystems of one snapshot's stack, or None when unknown/empty (no filter).
+
+    With ``snapshot_id`` (the PR head under review) that snapshot of this project is used;
+    without it, the trusted default-branch import snapshot (``latest_import_snapshot``),
+    never a PR head. One query either way.
+
+    A snapshot whose ecosystems are all unknown to the rules (for example ``["go"]``) is
+    NOT treated as empty: it filters out every rule, because no rule ecosystem matches.
+    """
+    if snapshot_id is not None:
+        snap = session.scalars(
+            select(Snapshot).where(
+                Snapshot.id == snapshot_id,
+                Snapshot.project_id == project.id,
+                Snapshot.organization_id == project.organization_id,
+            )
+        ).first()
+    else:
+        snap = latest_import_snapshot(session, project)
     if snap is None or not isinstance(snap.stack, dict):
         return None
     eco = snap.stack.get("ecosystems")
@@ -138,9 +162,16 @@ def detected_ecosystems(session: Session, project: Project) -> set[str] | None:
 
 
 def resolve_effective(
-    session: Session, project: Project, *, kinds: Collection[str] | None = None
+    session: Session,
+    project: Project,
+    *,
+    kinds: Collection[str] | None = None,
+    snapshot_id: uuid.UUID | None = None,
 ) -> list[tuple[StandardRule, str]]:
-    """(rule, scope) pairs, scope ``org`` or ``project``; two queries, resolved in Python."""
+    """(rule, scope) pairs, scope ``org`` or ``project``; two queries, resolved in Python.
+
+    The ecosystem filter uses ``snapshot_id``'s stack when given (a review passes the PR
+    head it reviews), else the default-branch import snapshot (``detected_ecosystems``)."""
     rows = session.scalars(
         select(StandardRule).where(
             StandardRule.organization_id == project.organization_id,
@@ -157,7 +188,7 @@ def resolve_effective(
         if r.project_id is not None and r.status == "active":
             merged[r.key] = (r, "project")
 
-    ecosystems = detected_ecosystems(session, project)
+    ecosystems = detected_ecosystems(session, project, snapshot_id=snapshot_id)
     out = []
     for rule, scope in merged.values():
         if rule.status != "active" or not rule.enabled:
@@ -172,9 +203,15 @@ def resolve_effective(
 
 
 def effective_rules(
-    session: Session, project: Project, *, kinds: Collection[str] | None = None
+    session: Session,
+    project: Project,
+    *,
+    kinds: Collection[str] | None = None,
+    snapshot_id: uuid.UUID | None = None,
 ) -> list[StandardRule]:
-    return [r for r, _ in resolve_effective(session, project, kinds=kinds)]
+    return [
+        r for r, _ in resolve_effective(session, project, kinds=kinds, snapshot_id=snapshot_id)
+    ]
 
 
 # ---------------------------------------------------------------- packs
@@ -238,16 +275,19 @@ def adopt_pack(
     pack = get_pack(pack_id)
     if pack is None:
         raise KeyError(pack_id)
-    for attempt in (1, 2):
-        existing = _org_keys(session, organization_id)
-        try:
-            return _adopt_once(session, organization_id, pack, existing, now)
-        except IntegrityError as exc:
-            if not _is_key_violation(exc):
-                raise
-            if attempt == 2:
-                raise AdoptConflict() from None
-    raise AdoptConflict()  # unreachable
+    existing = _org_keys(session, organization_id)
+    try:
+        return _adopt_once(session, organization_id, pack, existing, now)
+    except IntegrityError as exc:
+        if not _is_key_violation(exc):
+            raise
+    existing = _org_keys(session, organization_id)
+    try:
+        return _adopt_once(session, organization_id, pack, existing, now)
+    except IntegrityError as exc:
+        if not _is_key_violation(exc):
+            raise
+        raise AdoptConflict() from None
 
 
 # ---------------------------------------------------------------- writes
@@ -453,12 +493,14 @@ _DEVICE_NAMES = frozenset(
 
 
 def _rule_file_name(key: str) -> str:
-    """``<key>.yml``; ``rule-<key>.yml`` when the key's stem is a Windows device name.
+    """``<key>.yml``; ``_<key>.yml`` when the key's stem is a Windows device name.
 
+    ``KEY_RE`` keys start with ``[a-z0-9]``, so no key's own file name begins with ``_``:
+    the escaped name cannot collide with another key's (``nul`` vs ``rule-nul``).
     The file name never reaches a finding: semgrep's ``check_id`` is the rule's own id
     behind the directory prefix."""
     stem = key.split(".", 1)[0]
-    return f"rule-{key}.yml" if stem in _DEVICE_NAMES else f"{key}.yml"
+    return f"_{key}.yml" if stem in _DEVICE_NAMES else f"{key}.yml"
 
 
 def _render_stored(row: StandardRule) -> str | None:
@@ -482,9 +524,15 @@ def _render_stored(row: StandardRule) -> str | None:
 
 
 def write_standards_dir(
-    session: Session, project: Project, parent: Path, *, settings: Settings | None = None
+    session: Session,
+    project: Project,
+    parent: Path,
+    *,
+    settings: Settings | None = None,
+    snapshot_id: uuid.UUID | None = None,
 ) -> Path | None:
-    """Write this project's active executable effective rules for one tool run.
+    """Write this project's active executable effective rules for one tool run
+    (ecosystem-filtered by ``snapshot_id``, the PR head being scanned, when given).
 
     Creates a fresh directory under ``parent`` (created if missing) holding one canonical
     file per rule, named ``<key>.yml``. A rule that no longer validates is skipped and
@@ -497,7 +545,7 @@ def write_standards_dir(
     """
     if settings is not None and not settings.standards_enabled:
         return None
-    rows = effective_rules(session, project, kinds=("executable",))
+    rows = effective_rules(session, project, kinds=("executable",), snapshot_id=snapshot_id)
     if not rows:
         return None
     rendered: list[tuple[str, str]] = []
@@ -538,6 +586,7 @@ __all__ = [
     "adopt_pack",
     "create_rule",
     "detected_ecosystems",
+    "latest_import_snapshot",
     "effective_rules",
     "override_rule",
     "patch_rule",

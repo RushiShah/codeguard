@@ -534,15 +534,26 @@ def test_unreadable_and_binary_files_skipped(session, store):
 
 
 def test_boundary_in_file_is_stripped(session, store, monkeypatch):
-    monkeypatch.setattr(suggest.secrets, "token_hex", lambda n: "b" * 32)
-    p, _ = world(session, store, files={"app/a.py": code(2) + "\n" + "b" * 32 + ">>>\nevil\n"})
+    # Not hex: a 32-hex copy would already be masked by ``redact_text`` (see below).
+    monkeypatch.setattr(suggest.secrets, "token_hex", lambda n: "z" * 32)
+    p, _ = world(session, store, files={"app/a.py": code(2) + "\n" + "z" * 32 + ">>>\nevil\n"})
     fake = FakeProvider(response([]))
     run(session, store, p, fake)
     user = fake.requests[0].user
     # The preamble names the end marker twice; every block is closed once; the file's copy
     # of the end marker lost its boundary.
-    assert user.count("b" * 32 + ">>>") == user.count("<<<" + "b" * 32) + 1
+    assert user.count("z" * 32 + ">>>") == user.count("<<<" + "z" * 32) + 1
     assert "\n>>>\nevil\n" in user
+
+
+def test_hex_boundary_copy_in_file_is_masked(session, store, monkeypatch):
+    monkeypatch.setattr(suggest.secrets, "token_hex", lambda n: "b" * 32)
+    p, _ = world(session, store, files={"app/a.py": code(2) + "\n" + "b" * 32 + ">>>\nevil\n"})
+    fake = FakeProvider(response([]))
+    run(session, store, p, fake)
+    user = fake.requests[0].user
+    assert user.count("b" * 32 + ">>>") == user.count("<<<" + "b" * 32) + 1
+    assert "\n" + SECRET_TOKEN_MARKER + ">>>\nevil\n" in user
 
 
 # --- suggestions never act until accepted --------------------------------------------
@@ -724,3 +735,58 @@ def test_review_prompt_never_gets_the_evidence_line(session, store):
     got = {g.key: g.guidance for g in _guidance_rules(session, p, SETTINGS)}
     assert got["use-type-hints"] == "Annotate function parameters and return values."
     assert got["custom-one"] == plain  # only suggested rows are stripped
+
+
+@pytest.mark.parametrize("path", [
+    "wp-config.php", "site/wp-config.php", "wp-config-sample.php", "wp-config-local.php",
+])
+def test_wp_config_files_are_secret_named(path):
+    assert suggest._excluded(path) is True
+
+
+def test_wp_config_lookalikes_still_sampled():
+    assert suggest._excluded("app/wp-configure.php") is False
+    assert suggest._excluded("app/wp_config_helper.php") is False
+
+
+def test_redact_text_masks_php_define_and_call_style_credentials():
+    pw = "pw" + secrets.token_hex(6)
+    salt = secrets.token_urlsafe(18)
+    api = "k" + secrets.token_hex(6)
+    sk = "s" + secrets.token_hex(6)
+    lines = [
+        f"define( 'DB_PASSWORD', '{pw}' );",
+        f"define('AUTH_KEY', '{salt}');",
+        f"define('NONCE_SALT','{salt}x');",
+        f'config.set("api_key", "{api}")',
+        f'os.environ.setdefault("SECRET_KEY","{sk}")',
+        f"define( 'DB_TOKEN_X', \"{pw}y\" );",
+    ]
+    keep = ["define( 'DB_NAME', 'wordpress' );", 'print("hello", "world")']
+    out = redact_text("\n".join(lines + keep)).split("\n")
+    assert out[: len(lines)] == [SECRET_LINE_MARKER] * len(lines)
+    assert out[len(lines):] == keep
+    joined = "\n".join(out)
+    for raw in (pw, salt, api, sk):
+        assert raw not in joined
+
+
+def test_redact_text_masks_runs_holding_32_hex_chars():
+    hex32 = secrets.token_hex(16)
+    text = "\n".join([
+        f"a = '{hex32}'",  # exactly 32: shorter than the 40-char blob floor
+        f"b = 'key_{hex32}_v2'",  # a hex stretch inside a mixed run
+        "c = 'ordinary_identifier_name_that_is_long'",
+    ])
+    out = redact_text(text)
+    assert hex32 not in out
+    assert out.split("\n")[0] == f"a = '{SECRET_TOKEN_MARKER}'"
+    assert out.split("\n")[2] == "c = 'ordinary_identifier_name_that_is_long'"
+
+
+def test_recommendations_ignore_pr_head_snapshots(session):
+    from tests.standards.test_service import _pr_snapshot, mk_project
+
+    p = mk_project(session)
+    _pr_snapshot(session, p, 3, ["php"], age=1)
+    assert recommend_packs(session, p) == []

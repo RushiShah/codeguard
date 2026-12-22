@@ -184,7 +184,58 @@ def test_effective_uses_at_most_two_queries(session):
     conn = session.connection()
     event.listen(conn, "before_cursor_execute", lambda *a: n.append(1))
     effective_rules(session, p)
-    assert len(n) <= 2  # org+project rows in one query, latest snapshot
+    assert len(n) <= 2  # org+project rows in one query, latest import snapshot
+    snap = mk_snapshot(session, p, ["python"])
+    n.clear()
+    effective_rules(session, p, snapshot_id=snap.id)
+    assert len(n) <= 2  # org+project rows, the given snapshot
+
+
+def _pr_snapshot(session, project, number, ecosystems, age):
+    from app.models import PullRequest, PullRequestRevision
+
+    snap = mk_snapshot(session, project, ecosystems, age=age)
+    pr = PullRequest(
+        organization_id=project.organization_id, project_id=project.id, number=number,
+        title="t", author="a", state="open", draft=False, base_ref="main", head_ref="f",
+        head_repo="a/b", html_url=f"https://github.com/a/b/pull/{number}",
+        latest_head_sha="a" * 40,
+    )
+    session.add(pr)
+    session.flush()
+    session.add(PullRequestRevision(
+        organization_id=project.organization_id, pull_request_id=pr.id, head_sha="a" * 40,
+        base_sha="b" * 40, status="ready", snapshot_id=snap.id,
+    ))
+    session.flush()
+    return snap
+
+
+def test_ecosystem_filter_uses_the_given_pr_snapshot(session):
+    org = get_or_create_default_org(session)
+    p = mk_project(session)
+    mk_rule(session, org.id, key="py", ecosystem="python")
+    mk_rule(session, org.id, key="php", ecosystem="php")
+    mk_rule(session, org.id, key="dart", ecosystem="dart")
+    snap_a = _pr_snapshot(session, p, 1, ["python"], age=10)
+    snap_b = _pr_snapshot(session, p, 2, ["php"], age=1)  # newer, PR B
+    # PR A's review keeps its own head's ecosystems despite PR B's newer snapshot.
+    assert keys(effective_rules(session, p, snapshot_id=snap_a.id)) == ["py"]
+    assert keys(effective_rules(session, p, snapshot_id=snap_b.id)) == ["php"]
+    # Without a snapshot: PR heads never decide; no import snapshot yet means no filter.
+    assert keys(effective_rules(session, p)) == ["dart", "php", "py"]
+    mk_snapshot(session, p, ["dart"], age=30)  # an older default-branch import
+    assert keys(effective_rules(session, p)) == ["dart"]
+    assert keys(effective_rules(session, p, snapshot_id=snap_a.id)) == ["py"]
+
+
+def test_ecosystem_filter_ignores_another_projects_snapshot_id(session):
+    org = get_or_create_default_org(session)
+    p = mk_project(session)
+    other = mk_project(session, name="q")
+    foreign = mk_snapshot(session, other, ["php"])
+    mk_rule(session, org.id, key="py", ecosystem="python")
+    assert keys(effective_rules(session, p, snapshot_id=foreign.id)) == ["py"]
 
 
 # ---------------------------------------------------------------- adopt_pack
@@ -302,14 +353,14 @@ def test_override_over_non_active_project_row_raises(session):
     assert row.enabled is False and row.severity == "medium"
 
 
-def _race_keys(monkeypatch, session, org_id, always):
+def _race_keys(monkeypatch, session, org_id):
     real = service._org_keys
     calls = []
 
     def racing(sess, oid):
         calls.append(1)
         keys = real(sess, oid)
-        if always or len(calls) == 1:
+        if len(calls) == 1:
             mk_rule(sess, oid, key=PACKS["python-core"].rules[1].key, origin="custom")
         return keys
 
@@ -319,7 +370,7 @@ def _race_keys(monkeypatch, session, org_id, always):
 
 def test_adopt_race_retries_once_and_skips(session, monkeypatch):
     org = get_or_create_default_org(session)
-    calls = _race_keys(monkeypatch, session, org.id, always=False)
+    calls = _race_keys(monkeypatch, session, org.id)
     n = len(PACKS["python-core"].rules)
     res = adopt_pack(session, org.id, "python-core", now=NOW)
     assert len(calls) == 2
@@ -329,8 +380,7 @@ def test_adopt_race_retries_once_and_skips(session, monkeypatch):
 
 def test_adopt_race_persisting_raises_conflict(session, monkeypatch):
     org = get_or_create_default_org(session)
-    _race_keys(monkeypatch, session, org.id, always=True)
-    # second attempt also reads a stale (empty) key set -> conflict again
+    # both attempts read a stale (empty) key set -> conflict twice
     monkeypatch.setattr(
         service, "_org_keys", lambda sess, oid: set()
     )

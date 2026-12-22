@@ -202,15 +202,21 @@ def _dedupe(findings: list[AiFinding], raw_by_shown: dict[str, str]) -> tuple[li
 
 
 def _guidance_rules(
-    session: Session, project: Project, settings: Settings
+    session: Session,
+    project: Project,
+    settings: Settings,
+    snapshot_id: uuid.UUID | None = None,
 ) -> tuple[GuidanceRule, ...]:
-    """The project's effective guidance standards as sent to the model: none (and no query)
-    when standards are disabled; a stored row that no longer validates is skipped."""
+    """The project's effective guidance standards as sent to the model, ecosystem-filtered
+    by ``snapshot_id`` (the PR head under review): none (and no query) when standards are
+    disabled; a stored row that no longer validates is skipped."""
     if not settings.standards_enabled:
         return ()
     out: list[GuidanceRule] = []
     skipped = 0
-    for row in standards_service.effective_rules(session, project, kinds=("guidance",)):
+    for row in standards_service.effective_rules(
+        session, project, kinds=("guidance",), snapshot_id=snapshot_id
+    ):
         try:
             rule = validate_rule_fields(
                 key=row.key, title=row.title, kind=row.kind, ecosystem=row.ecosystem,
@@ -282,7 +288,7 @@ def _run_ai(
     if not ctx.files and not ctx.finding_refs:
         return _Ai("unavailable", "empty_context", stats=stats, ctx=ctx)
 
-    guidance = _guidance_rules(session, project, settings)
+    guidance = _guidance_rules(session, project, settings, revision.snapshot_id)
     stats["standards_guidance_rules"] = len(guidance)
     request = LLMRequest(
         system=build_system_prompt(settings.ai_max_ai_findings, guidance),

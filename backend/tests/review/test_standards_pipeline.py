@@ -127,6 +127,34 @@ def test_two_rules_written_mounted_and_removed(session, store, ctx, tmp_path):
     assert tmp_children(tmp_path) == []
 
 
+def test_rules_follow_the_revisions_own_snapshot_ecosystems(session, store, ctx, tmp_path):
+    proj, _ = ctx
+    mk_rule(session, proj, "no-print")  # python
+    mk_rule(session, proj, "php-rule", ecosystem="php",
+            semgrep_yaml="languages: [php]\npattern: eval(...)\n")
+    from app.models import PullRequest
+
+    proj, pr = ctx
+    pr_b = PullRequest(
+        organization_id=proj.organization_id, project_id=proj.id, number=8, title="t",
+        author="a", state="open", draft=False, base_ref="main", head_ref="g",
+        head_repo="fork/repo", html_url="https://github.com/base/repo/pull/8",
+        latest_head_sha=pr.latest_head_sha,
+    )
+    session.add(pr_b)
+    session.flush()
+    rev_a = make_rev(session, store, ctx)  # PR A, app.py: python
+    # PR B, newer, php only
+    make_rev(session, store, (proj, pr_b), files={"index.php": b"<?php echo 1;\n"})
+    seen = {}
+
+    def on_call(spec):
+        seen["files"] = sorted(p.name for p in spec.standards_dir.iterdir())
+
+    run(session, store, rev_a, [StdAdapter()], settings(tmp_path), FakeRun(on_call=on_call))
+    assert seen["files"] == ["no-print.yml"]
+
+
 def test_dir_removed_when_run_raises(session, store, ctx, tmp_path):
     proj, _ = ctx
     mk_rule(session, proj, "no-print")
@@ -259,6 +287,25 @@ def test_standards_tmp_dir_inside_snapshot_store_is_refused(session, store, ctx,
     fake = run(session, store, rev, [StdAdapter()], s)
     assert fake.specs[0].standards_dir is None
     assert not (store.root / "std").exists()
+    tr = session.scalars(sa.select(ToolRun).where(ToolRun.revision_id == rev.id)).one()
+    assert tr.error == runner_mod.ERR_STANDARDS_NOT_APPLIED
+
+
+@pytest.mark.parametrize("where", ["same", "inside", "parent"])
+def test_standards_tmp_dir_overlapping_rules_dir_is_refused(session, store, ctx, tmp_path,
+                                                            where):
+    proj, _ = ctx
+    mk_rule(session, proj, "no-print")
+    rev = make_rev(session, store, ctx)
+    rules = tmp_path / "rules" / "bundled"
+    rules.mkdir(parents=True)
+    tmp = {"same": rules, "inside": rules / "std", "parent": rules.parent}[where]
+    s = settings(tmp_path, standards_tmp_dir=str(tmp), rules_dir=str(rules))
+    fake = run(session, store, rev, [StdAdapter()], s)
+    assert fake.specs[0].standards_dir is None
+    assert fake.specs[0].args == ["scan", "/src"]
+    assert sorted(p.name for p in rules.iterdir()) == []
+    assert sorted(p.name for p in rules.parent.iterdir()) == ["bundled"]
     tr = session.scalars(sa.select(ToolRun).where(ToolRun.revision_id == rev.id)).one()
     assert tr.error == runner_mod.ERR_STANDARDS_NOT_APPLIED
 
@@ -456,9 +503,17 @@ def test_writer_avoids_windows_device_names(session, ctx, tmp_path):
     mk_rule(session, proj, "con.x")
     d = write_standards_dir(session, proj, tmp_path / "p")
     names = sorted(p.name for p in d.iterdir())
-    assert names == ["rule-con.x.yml", "rule-nul.yml"]
+    assert names == ["_con.x.yml", "_nul.yml"]
     for p in d.iterdir():
         validate_rendered(p.read_text(encoding="ascii"))
+
+
+def test_writer_device_name_escape_cannot_collide_with_another_key(session, ctx, tmp_path):
+    proj, _ = ctx
+    mk_rule(session, proj, "nul")
+    mk_rule(session, proj, "rule-nul")  # the old escape's output, now a key of its own
+    d = write_standards_dir(session, proj, tmp_path / "p")
+    assert sorted(p.name for p in d.iterdir()) == ["_nul.yml", "rule-nul.yml"]
 
 
 def test_writer_ignores_other_org_and_project_rules(session, ctx, tmp_path):

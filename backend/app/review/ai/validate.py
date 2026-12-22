@@ -10,7 +10,8 @@ that repeats an earlier (higher-ranked) one is dropped before the ``ai_max_ai_fi
 A finding naming an owner standard (non-empty ``standard``) survives only when that key is
 one of the guidance rules sent with the prompt; its severity is then clamped to at most
 the rule's severity (never raised). When no standards were sent, a non-empty ``standard``
-is cleared (``standard_ignored``) and the finding is checked as usual.
+is cleared (``standard_ignored``) and the finding is checked as usual. A missing
+``standard`` counts as empty; a present non-string one makes the entry bad.
 """
 
 import re
@@ -171,7 +172,8 @@ def _parse_finding(raw: object) -> dict | None:
     fix = raw.get("suggested_fix", ...)
     if fix is not None and not isinstance(fix, str):
         return None
-    if not isinstance(raw.get("standard"), str):
+    standard = raw.get("standard", "")  # missing: no standard (older replies omit it)
+    if not isinstance(standard, str):
         return None
     return {
         "path": clean_text(raw["path"], PATH_MAX),
@@ -184,7 +186,7 @@ def _parse_finding(raw: object) -> dict | None:
         "why": clean_text(raw["why"], TEXT_MAX),
         "suggested_fix": None if fix is None else clean_text(fix, TEXT_MAX),
         "evidence": clean_text(raw["evidence"], EVIDENCE_MAX),
-        "standard": clean_text(raw["standard"], STANDARD_MAX).strip(),
+        "standard": clean_text(standard, STANDARD_MAX).strip(),
     }
 
 

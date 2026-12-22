@@ -361,8 +361,9 @@ def _handle_suggest(session, claim, store, make_api, fetcher, token, settings):
     a re-run would repeat the AI call. Every gate (privacy, enabled, snapshot, budget) is re-checked by
     suggest_standards; its fixed failures, provider failures included, end the job as
     ``failed`` with that fixed string and no retry (the usage row of a failed call is kept).
-    Only unexpected errors (database, ...) propagate to the shared classification.
-    suggest_standards is looked up at call time (tests replace it)."""
+    Unexpected errors (database, ...) propagate and are final too (_classify_suggest):
+    a retry could repeat the paid AI call. suggest_standards is looked up at call time
+    (tests replace it)."""
     pid = _uuid(claim.payload.get("project_id"))
     project = session.get(Project, pid) if pid else None
     if project is None:
@@ -412,12 +413,25 @@ def _classify_post(exc: Exception) -> tuple[str, str, bool] | None:
     return "internal error", "", True
 
 
+def _classify_suggest(exc: Exception) -> tuple[str, str, bool] | None:
+    """The suggest_standards job's own classification (None: fall back to _classify).
+    Every failure except a missing token is final: the error may come after the paid AI
+    call (e.g. a database error at the commit), and a retry would make it again."""
+    if isinstance(exc, _TokenNotConfigured):
+        return None  # the shared classification (already final)
+    return "internal error", "", True
+
+
 def _classify(exc: Exception, kind: str | None = None) -> tuple[str, str, bool]:
     """Return (job error, revision error, final) using fixed strings only."""
     if kind == "post_review":
         post = _classify_post(exc)
         if post is not None:
             return post
+    if kind == "suggest_standards":
+        own = _classify_suggest(exc)
+        if own is not None:
+            return own
     if isinstance(exc, GitHubAuthError):
         return "github: authentication failed", "github: authentication failed", True
     if isinstance(exc, _TokenNotConfigured):

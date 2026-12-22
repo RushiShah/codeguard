@@ -92,6 +92,22 @@ _REMOVED_CREDENTIAL = re.compile(
     r"[A-Za-z0-9_.-]{0,64}[\"']{0,2}\s{0,16}[:=]{1,2}\s{0,16}[\"']?\S{6}",
     re.IGNORECASE,
 )
+# A call or define passing a credential-looking quoted name, then a quoted value:
+# ``define( 'DB_PASSWORD', 'x' )``, ``config.set("api_key", "...")``,
+# ``os.environ.setdefault("SECRET_KEY","...")``. Linear time: bounded classes around one
+# literal keyword, then single bounded quantifiers.
+_CALL_CREDENTIAL = re.compile(
+    r"[\"'][A-Za-z0-9_.-]{0,64}(?:password|passwd|pwd|secret|token|key|salt|credential)"
+    r"[A-Za-z0-9_.-]{0,64}[\"']\s{0,16},\s{0,16}[\"'][^\"'\s]",
+    re.IGNORECASE,
+)
+
+
+def _credential_line(line: str, start: int = 0) -> bool:
+    return (
+        _REMOVED_CREDENTIAL.search(line, start) is not None
+        or _CALL_CREDENTIAL.search(line, start) is not None
+    )
 
 
 @dataclass
@@ -170,7 +186,7 @@ def _redact_patch(patch: str, secret_lines: set[int]) -> tuple[str, int]:
         elif head is not None and line == "":
             head += 1  # a context line whose leading space was stripped (as diff.py counts)
         # "-" lines (removed side) and "\ No newline at end of file" consume no head line
-        if c == "-" and _REMOVED_CREDENTIAL.search(line, 1) is not None:
+        if c == "-" and _credential_line(line, 1):
             secret = True  # removed lines never get gitleaks line numbers
         if orphan_end:
             for i in range(hunk_start, len(out)):
@@ -190,7 +206,7 @@ def redact_patch(patch: str, secret_lines: set[int]) -> str:
     """Replace the content of each ``+``/`` `` line whose head line number is in
     ``secret_lines``, of every line of a private key block (any prefix, see ``_KeyBlocks``;
     an END line with no BEGIN in view hides its hunk up to it), and of each ``-`` line that
-    looks like a credential assignment, with ``SECRET_LINE_MARKER``; the one-character
+    looks like a credential assignment or credential call, with ``SECRET_LINE_MARKER``; the one-character
     prefix is kept. Hunk headers lose their function-context trailer. Lines after a
     malformed hunk header get no line-number redaction. Never raises."""
     return _redact_patch(patch, secret_lines)[0]
@@ -207,13 +223,19 @@ TEXT_TOKEN_PATTERNS = (
 )
 # scheme://user:password@ (the user may be empty): the userinfo is replaced.
 _URL_CREDENTIALS = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]{0,30}://)[^\s:/@]{0,256}:[^\s/@]{1,256}@")
-# A long base64/hex-looking run; masked when all hex or mixed like random data.
-_BLOB = re.compile(r"[A-Za-z0-9+/_=-]{40,}")
+# A long base64/hex-looking run (32+); masked when it holds a hex stretch of 32+ characters,
+# or, from 40 characters, when all hex or mixed like random data.
+_BLOB = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
 _HEX = re.compile(r"[0-9a-fA-F]+")
+_HEX32 = re.compile(r"[0-9a-fA-F]{32}")
 
 
 def _blob(m: re.Match) -> str:
     run = m.group(0)
+    if _HEX32.search(run) is not None:
+        return SECRET_TOKEN_MARKER
+    if len(run) < 40:
+        return run
     if _HEX.fullmatch(run) is not None:
         return SECRET_TOKEN_MARKER
     digits = sum(c.isdigit() for c in run)
@@ -226,12 +248,13 @@ def redact_text(text: str) -> str:
     """Redact one whole untrusted text (a source file, not a patch).
 
     Lines: every line of a private key block (see ``_KeyBlocks``) and every line that looks
-    like a credential assignment (``_REMOVED_CREDENTIAL``) becomes ``SECRET_LINE_MARKER`` (a
+    like a credential assignment (``_REMOVED_CREDENTIAL``) or a call/define passing a
+    credential-looking quoted name and value (``_CALL_CREDENTIAL``) becomes ``SECRET_LINE_MARKER`` (a
     trailing CR is kept); an END ... PRIVATE KEY line with no BEGIN before it hides itself
     and every line back to the previous blank line (or the start of the text). Then every
     ``SECRET_TOKEN_PATTERNS`` and ``TEXT_TOKEN_PATTERNS`` match (JWTs, provider keys), the
-    userinfo of ``scheme://user:pass@`` URLs, and long (40+) base64/hex-looking runs become
-    ``SECRET_TOKEN_MARKER``. Never raises; changes no other function here."""
+    userinfo of ``scheme://user:pass@`` URLs, runs holding a 32+ character hex stretch and
+    long (40+) base64/hex-looking runs become ``SECRET_TOKEN_MARKER``. Never raises; changes no other function here."""
     if not text:
         return text
     keys = _KeyBlocks()
@@ -250,7 +273,7 @@ def redact_text(text: str) -> str:
             while i >= 0 and out[i].strip() != "":
                 out[i] = masked(out[i])
                 i -= 1
-        if keys.secret(line) or orphan_end or _REMOVED_CREDENTIAL.search(line) is not None:
+        if keys.secret(line) or orphan_end or _credential_line(line):
             line = masked(line)
         out.append(line)
     s = "\n".join(out)

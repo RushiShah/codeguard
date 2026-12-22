@@ -1972,17 +1972,35 @@ def test_suggest_job_budget_exceeded(sf, store, monkeypatch):
     assert fake.factory_calls == 0 and suggest_rows(sf, pid) == []
 
 
-def test_suggest_job_unexpected_error_retries(sf, store, monkeypatch):
+@pytest.mark.parametrize("error", [
+    RuntimeError("db down"), ValueError("x"), LookupError("x"), GitHubUnavailable(),
+    GitHubRateLimited(),
+])
+def test_suggest_job_unexpected_error_is_final(sf, store, monkeypatch, error):
+    # The error may come after the paid AI call; a retry would make that call again.
     from app import worker
 
+    calls = []
+
     def boom(*a, **kw):
-        raise RuntimeError("db down")
+        calls.append(1)
+        raise error
 
     queue_suggest(sf, store)
     monkeypatch.setattr(worker, "suggest_standards", boom)
     run(sf, store)
     job = job_of(sf, "suggest_standards")
-    assert (job.status, job.last_error) == ("queued", "RuntimeError")
+    assert (job.status, job.last_error, job.attempts) == ("failed", "internal error", 1)
+    assert run(sf, store)[0] is False and len(calls) == 1
+
+
+def test_suggest_job_without_token_fails_with_the_shared_message(sf, store, monkeypatch):
+    fake = use_fake_provider(monkeypatch)
+    queue_suggest(sf, store)
+    run(sf, store, settings=Settings(github_token=None))
+    job = job_of(sf, "suggest_standards")
+    assert (job.status, job.last_error) == ("failed", "github token not configured")
+    assert fake.factory_calls == 0
 
 
 def test_suggest_job_is_not_reclaimed_after_a_lost_lease(sf, store, monkeypatch):

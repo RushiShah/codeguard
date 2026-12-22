@@ -202,11 +202,14 @@ def test_standard_non_string_is_bad_entry(bad):
     assert r.findings == [] and r.stats["dropped_bad_entry"] == 1
 
 
-def test_standard_missing_is_bad_entry():
+@pytest.mark.parametrize("stds", [STDS, None])
+def test_standard_missing_counts_as_empty(stds):
     f = finding(standard="")
     del f["standard"]
-    r = vrun([f], STDS)
-    assert r.findings == [] and r.stats["dropped_bad_entry"] == 1
+    r = vrun([f], stds)
+    (kept,) = r.findings
+    assert kept.standard == "" and kept.severity == "high"
+    assert r.stats["dropped_bad_entry"] == 0 and r.stats["standard_ignored"] == 0
 
 
 # --- reviewer ----------------------------------------------------------------------------
@@ -387,3 +390,18 @@ def test_standards_guidance_never_reaches_request_changes(session, store):
     want = expected_recommendation(session, rev)
     assert (r.recommendation, r.recommendation_reasons) == (want.level, want.reasons)
     assert r.recommendation != "request_changes"
+
+
+def test_guidance_uses_the_reviewed_revisions_snapshot(session, store, monkeypatch):
+    rev = make_world(session, store)
+    mk_rule(session, project_of(session, rev), "no-zero-div")
+    real = standards_service.effective_rules
+    seen = []
+
+    def spy(*a, **kw):
+        seen.append(kw.get("snapshot_id"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(standards_service, "effective_rules", spy)
+    go(session, store, rev, FakeProvider(response()))
+    assert rev.snapshot_id is not None and seen == [rev.snapshot_id]
