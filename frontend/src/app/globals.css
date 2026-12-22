@@ -77,3 +77,11 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 .login h1 { margin: 0 0 0.5rem; font-size: 1.25rem; }
 .login input { padding: 0.4rem; }
+
+.page-head { display: flex; align-items: center; justify-content: space-between; }
+.inbox-table { width: 100%; border-collapse: collapse; background: var(--surface); }
+.inbox-table th, .inbox-table td { text-align: left; padding: 0.5rem; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.inbox-table .truncate { display: inline-block; max-width: 28rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.marker { display: inline-block; margin-right: 0.5rem; font-size: 0.75rem; color: var(--muted); }
+.muted { color: var(--muted); }
+.poll-list { list-style: none; padding: 0; display: flex; gap: 1rem; flex-wrap: wrap; }

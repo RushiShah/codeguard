@@ -22,6 +22,7 @@ const STATUS: Record<string, Entry> = {
   done: { label: "done", cls: "badge-low" },
   completed: { label: "completed", cls: "badge-low" },
   pending: { label: "pending", cls: "badge-info" },
+  ingesting: { label: "ingesting", cls: "badge-info" },
   running: { label: "running", cls: "badge-info" },
   failed: { label: "failed", cls: "badge-high" },
   error: { label: "error", cls: "badge-high" },
