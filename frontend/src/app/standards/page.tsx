@@ -17,23 +17,44 @@ function byEcosystemKey(a: Rule, b: Rule): number {
   return a.ecosystem.localeCompare(b.ecosystem) || a.key.localeCompare(b.key);
 }
 
+interface Loaded {
+  /** The scope these rows were loaded for (null = organisation). */
+  scope: string | null;
+  rules: Rule[];
+  /** Keys of the organisation's active rules (marks a project row as an override). */
+  orgKeys: string[];
+}
+
 /**
  * Project scope: the effective rules (org rules with this project's overrides applied), plus
- * the project's own active rows the effective list leaves out (a disabled override, or one for
- * an ecosystem the latest snapshot lacks), so they can still be re-enabled or deleted.
+ * - the project's own active rows the effective list leaves out (a disabled override, or one
+ *   for an ecosystem the latest snapshot lacks), so they can be re-enabled or deleted, and
+ * - org rules disabled at org level and not shadowed by an own row, so they can be enabled
+ *   for this project through an override.
  */
-async function loadRules(projectId: string | null): Promise<Rule[]> {
-  if (!projectId) return api.rules({ status: "active" });
-  const [effective, own] = await Promise.all([
+async function loadRules(projectId: string | null): Promise<Loaded> {
+  if (!projectId) {
+    const rules = await api.rules({ status: "active" });
+    return { scope: null, rules, orgKeys: rules.map((r) => r.key) };
+  }
+  const [effective, own, org] = await Promise.all([
     api.rules({ projectId, include: "effective" }),
     api.rules({ projectId, status: "active" }),
+    api.rules({ status: "active" }),
   ]);
   const seen = new Set(effective.map((r) => r.id));
-  const shadowed = new Set(own.map((r) => r.key));
-  const extra = own.filter((r) => !seen.has(r.id)).map((r) => ({ ...r, scope: "project" }));
+  const ownKeys = new Set(own.map((r) => r.key));
+  const extraOwn = own.filter((r) => !seen.has(r.id)).map((r) => ({ ...r, scope: "project" }));
+  const disabledOrg = org
+    .filter((r) => !r.enabled && !ownKeys.has(r.key) && !seen.has(r.id))
+    .map((r) => ({ ...r, scope: "org" }));
   // An own row hidden from the effective list still shadows the org rule with its key.
-  const kept = effective.filter((r) => r.scope !== "org" || !shadowed.has(r.key));
-  return [...kept, ...extra].sort(byEcosystemKey);
+  const kept = effective.filter((r) => r.scope !== "org" || !ownKeys.has(r.key));
+  return {
+    scope: projectId,
+    rules: [...kept, ...extraOwn, ...disabledOrg].sort(byEcosystemKey),
+    orgKeys: org.map((r) => r.key),
+  };
 }
 
 function ScopeSelector({ projectId }: { projectId: string | null }) {
@@ -62,6 +83,8 @@ function ScopeSelector({ projectId }: { projectId: string | null }) {
 
 function StandardsView({ projectId }: { projectId: string | null }) {
   const rules = useApi(() => loadRules(projectId), [projectId]);
+  // After a scope switch the hook still holds the previous scope's rows: never show them.
+  const loaded = rules.data && rules.data.scope === projectId ? rules.data : undefined;
   return (
     <div>
       <div className="page-head">
@@ -87,18 +110,30 @@ function StandardsView({ projectId }: { projectId: string | null }) {
         {projectId && (
           <p className="muted">
             Changing an organisation rule here creates a project override (a copy for this project only).
-            Deleting an override makes the project follow the organisation rule again.
+            Deleting a project override makes the project follow the organisation rule again; deleting a
+            project rule removes it entirely.
           </p>
         )}
         <ErrorBox error={rules.error} />
-        {rules.loading && !rules.data ? (
+        {loaded ? (
+          <RuleTable
+            key={projectId ?? "org"}
+            rules={loaded.rules}
+            orgKeys={loaded.orgKeys}
+            projectId={projectId}
+            onChanged={rules.reload}
+          />
+        ) : rules.loading ? (
           <p>Loading…</p>
-        ) : rules.data ? (
-          <RuleTable rules={rules.data} projectId={projectId} onChanged={rules.reload} />
         ) : null}
       </section>
 
-      <RuleForm key={projectId ?? "org"} projectId={projectId} onCreated={rules.reload} />
+      <RuleForm
+        key={projectId ?? "org"}
+        projectId={projectId}
+        existing={loaded?.rules ?? []}
+        onCreated={rules.reload}
+      />
     </div>
   );
 }

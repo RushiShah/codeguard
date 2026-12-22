@@ -16,10 +16,12 @@ type Change = { enabled?: boolean; severity?: string };
  */
 export function RuleTable({
   rules,
+  orgKeys = [],
   projectId,
   onChanged,
 }: {
   rules: Rule[];
+  orgKeys?: string[];
   projectId: string | null;
   onChanged: () => void;
 }) {
@@ -117,7 +119,9 @@ export function RuleTable({
                 </td>
                 {projectId && (
                   <td>
-                    <span className="marker">{fromOrg ? "from organisation" : "project override"}</span>
+                    <span className="marker">
+                      {fromOrg ? "from organisation" : orgKeys.includes(r.key) ? "project override" : "project rule"}
+                    </span>
                   </td>
                 )}
                 <td>

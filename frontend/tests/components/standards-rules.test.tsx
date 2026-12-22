@@ -26,6 +26,7 @@ import type { PackSummary, Project, Rule } from "@/lib/types";
 const P = "22222222-2222-2222-2222-222222222222";
 const R1 = "66666666-6666-6666-6666-666666666666";
 const R2 = "77777777-7777-7777-7777-777777777777";
+const R3 = "99999999-9999-9999-9999-999999999999";
 const XSS = "<script>x</script>";
 const m = (f: unknown) => f as ReturnType<typeof vi.fn>;
 
@@ -45,6 +46,13 @@ const PROJ: Project = {
   id: P, name: "Proj", source_type: "github", github_repo: "o/r", privacy_mode: "full_ai",
   review_enabled: true, created_at: "2026-01-01",
 };
+
+/** Project scope issues three list calls: effective, the project's own rows, the org rows. */
+function projectRules({ effective, own = [], org = [] }: { effective: Rule[]; own?: Rule[]; org?: Rule[] }) {
+  m(api.rules).mockImplementation(async (q: { include?: string; projectId?: string }) =>
+    q.include === "effective" ? effective : q.projectId ? own : org,
+  );
+}
 
 function row(name: string) {
   return screen.getByText(name, { selector: "td" }).closest("tr") as HTMLElement;
@@ -122,23 +130,32 @@ describe("standards page", () => {
 
   it("project scope lists effective rules with markers", async () => {
     nav.query = `project=${P}`;
-    m(api.rules).mockImplementation(async (q: { include?: string }) =>
-      q.include === "effective"
-        ? [rule({ scope: "org" }), rule({ id: R2, key: "proj-rule", title: "Mine", project_id: P, scope: "project" })]
-        : [rule({ id: R2, key: "proj-rule", title: "Mine", project_id: P })],
-    );
+    const ORG3 = "88888888-8888-8888-8888-888888888888";
+    projectRules({
+      effective: [
+        rule({ scope: "org" }),
+        rule({ id: R2, key: "proj-rule", title: "Mine", project_id: P, scope: "project" }),
+        rule({ id: R3, key: "shadow", title: "Shadow", project_id: P, scope: "project" }),
+      ],
+      own: [
+        rule({ id: R2, key: "proj-rule", title: "Mine", project_id: P }),
+        rule({ id: R3, key: "shadow", title: "Shadow", project_id: P }),
+      ],
+      org: [rule(), rule({ id: ORG3, key: "shadow", title: "Org shadow" })],
+    });
     render(<StandardsPage />);
     await screen.findByText("no-print", { selector: "td" });
     expect(api.rules).toHaveBeenCalledWith({ projectId: P, include: "effective" });
     expect(within(row("no-print")).getByText("from organisation")).toBeInTheDocument();
-    expect(within(row("proj-rule")).getByText("project override")).toBeInTheDocument();
+    expect(within(row("shadow")).getByText("project override")).toBeInTheDocument();
+    expect(within(row("proj-rule")).getByText("project rule")).toBeInTheDocument();
+    expect(screen.queryByText("Org shadow", { selector: "td" })).not.toBeInTheDocument();
+    expect(screen.getByText(/deleting a project rule removes it entirely/i)).toBeInTheDocument();
   });
 
   it("project scope keeps disabled project overrides visible so they can be re-enabled", async () => {
     nav.query = `project=${P}`;
-    m(api.rules).mockImplementation(async (q: { include?: string }) =>
-      q.include === "effective" ? [] : [rule({ id: R2, project_id: P, enabled: false })],
-    );
+    projectRules({ effective: [], own: [rule({ id: R2, project_id: P, enabled: false })], org: [rule()] });
     m(api.patchRule).mockResolvedValue(rule({ id: R2, project_id: P, enabled: true }));
     render(<StandardsPage />);
     await screen.findByText("no-print", { selector: "td" });
@@ -147,11 +164,25 @@ describe("standards page", () => {
     await waitFor(() => expect(api.patchRule).toHaveBeenCalledWith(R2, { enabled: true }));
   });
 
+  it("project scope lists org rules disabled at org level so they can be enabled per project", async () => {
+    nav.query = `project=${P}`;
+    projectRules({
+      effective: [],
+      own: [rule({ id: R2, key: "own-off", project_id: P, enabled: false })],
+      org: [rule({ enabled: false }), rule({ id: R3, key: "own-off", title: "Org copy", enabled: false })],
+    });
+    m(api.override).mockResolvedValue(rule({ id: R2, project_id: P }));
+    render(<StandardsPage />);
+    await screen.findByText("no-print", { selector: "td" });
+    expect(within(row("no-print")).getByText("from organisation")).toBeInTheDocument();
+    expect(screen.queryByText("Org copy", { selector: "td" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Enabled: no-print"));
+    await waitFor(() => expect(api.override).toHaveBeenCalledWith(P, { key: "no-print", enabled: true }));
+  });
+
   it("project scope change on an org rule sends override with the key", async () => {
     nav.query = `project=${P}`;
-    m(api.rules).mockImplementation(async (q: { include?: string }) =>
-      q.include === "effective" ? [rule({ scope: "org" })] : [],
-    );
+    projectRules({ effective: [rule({ scope: "org" })], org: [rule()] });
     m(api.override).mockResolvedValue(rule({ id: R2, project_id: P, severity: "low" }));
     render(<StandardsPage />);
     await screen.findByText("no-print", { selector: "td" });
@@ -163,15 +194,89 @@ describe("standards page", () => {
 
   it("project scope override 409 shows the detail", async () => {
     nav.query = `project=${P}`;
-    m(api.rules).mockImplementation(async (q: { include?: string }) =>
-      q.include === "effective" ? [rule({ scope: "org" })] : [],
-    );
+    projectRules({ effective: [rule({ scope: "org" })], org: [rule()] });
     m(api.override).mockRejectedValue(new ApiError(409, "rule is not active"));
     render(<StandardsPage />);
     await screen.findByText("no-print", { selector: "td" });
     fireEvent.click(screen.getByLabelText("Enabled: no-print"));
     expect(await screen.findByText("rule is not active")).toBeInTheDocument();
     expect(api.override).toHaveBeenCalledWith(P, { key: "no-print", enabled: false });
+  });
+
+  it("reloads the rules after patch, delete and adopt", async () => {
+    m(api.patchRule).mockResolvedValue(rule({ severity: "high" }));
+    m(api.deleteRule).mockResolvedValue(undefined);
+    m(api.adoptPack).mockResolvedValue({ created: 1, skipped: 0 });
+    render(<StandardsPage />);
+    await screen.findByText("no-print", { selector: "td" });
+    expect(api.rules).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByLabelText("Severity: no-print"), { target: { value: "high" } });
+    await waitFor(() => expect(api.rules).toHaveBeenCalledTimes(2));
+    await screen.findByText("no-print", { selector: "td" });
+    fireEvent.click(await screen.findByRole("button", { name: "Delete no-print" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm delete no-print" }));
+    await waitFor(() => expect(api.rules).toHaveBeenCalledTimes(3));
+    fireEvent.click(screen.getByRole("button", { name: "Adopt Python core" }));
+    await waitFor(() => expect(api.rules).toHaveBeenCalledTimes(4));
+  });
+
+  it("does not show the previous scope's rows while the new scope loads", async () => {
+    const view = render(<StandardsPage />);
+    await screen.findByText("no-print", { selector: "td" });
+    nav.query = `project=${P}`;
+    m(api.rules).mockImplementation(() => new Promise(() => {}));
+    view.rerender(<StandardsPage />);
+    await waitFor(() => expect(api.rules).toHaveBeenCalledWith({ projectId: P, include: "effective" }));
+    expect(screen.queryByText("no-print", { selector: "td" })).not.toBeInTheDocument();
+    expect(screen.getAllByText("Loading…").length).toBeGreaterThan(0);
+  });
+
+  it("warns on an org key clash in project scope and requires a second confirm", async () => {
+    nav.query = `project=${P}`;
+    projectRules({ effective: [rule({ scope: "org" })], org: [rule()] });
+    m(api.createRule).mockResolvedValue(rule({ id: R2, project_id: P, kind: "guidance" }));
+    render(<StandardsPage />);
+    await screen.findByText("no-print", { selector: "td" });
+    fireEvent.change(screen.getByLabelText("Key"), { target: { value: "no-print" } });
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Softer" } });
+    expect(screen.getByText(/this key exists in the organisation; your rule will replace it for this project/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "guidance" } });
+    fireEvent.change(screen.getByLabelText(/Guidance/), { target: { value: "Prefer logging." } });
+    expect(screen.getByText(/removes the tool-confirmed check for this project/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }));
+    expect(api.createRule).not.toHaveBeenCalled();
+    // decline
+    fireEvent.click(screen.getByRole("button", { name: "Cancel create" }));
+    expect(screen.queryByRole("button", { name: "Confirm replace" })).not.toBeInTheDocument();
+    expect(api.createRule).not.toHaveBeenCalled();
+    // confirm
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm replace" }));
+    await waitFor(() => expect(api.createRule).toHaveBeenCalledTimes(1));
+    expect(m(api.createRule).mock.calls[0][0]).toMatchObject({ project_id: P, key: "no-print", kind: "guidance" });
+  });
+
+  it("no clash warning without a matching key or in org scope", async () => {
+    nav.query = `project=${P}`;
+    projectRules({ effective: [rule({ scope: "org" })], org: [rule()] });
+    m(api.createRule).mockResolvedValue(rule({ id: R2, project_id: P }));
+    const view = render(<StandardsPage />);
+    await screen.findByText("no-print", { selector: "td" });
+    fireEvent.change(screen.getByLabelText("Key"), { target: { value: "other-key" } });
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Other" } });
+    fireEvent.change(screen.getByLabelText(/Semgrep YAML/), { target: { value: "pattern: x" } });
+    expect(screen.queryByText(/this key exists in the organisation/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }));
+    await waitFor(() => expect(api.createRule).toHaveBeenCalledTimes(1));
+    view.unmount();
+
+    nav.query = "";
+    m(api.rules).mockReset();
+    m(api.rules).mockResolvedValue([rule()]);
+    render(<StandardsPage />);
+    await screen.findByText("no-print", { selector: "td" });
+    fireEvent.change(screen.getByLabelText("Key"), { target: { value: "no-print" } });
+    expect(screen.queryByText(/this key exists in the organisation/i)).not.toBeInTheDocument();
   });
 
   it("invalid project param shows an error and calls no rules endpoint", async () => {
@@ -277,6 +382,52 @@ describe("rule form", () => {
       project_id: P, key: "use-logging", title: "Use logging", kind: "guidance", ecosystem: "js_ts",
       severity: "medium", guidance: "Prefer the logger.", semgrep_yaml: null,
     });
+  });
+
+  it("org-scope create omits project_id and sends guidance null for executable", async () => {
+    m(api.createRule).mockResolvedValue(rule());
+    render(<RuleForm projectId={null} onCreated={() => {}} />);
+    fillBasics();
+    fireEvent.change(screen.getByLabelText(/Semgrep YAML/), { target: { value: "pattern: x" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }));
+    await waitFor(() => expect(api.createRule).toHaveBeenCalled());
+    const body = m(api.createRule).mock.calls[0][0];
+    expect(body).not.toHaveProperty("project_id");
+    expect(body).toMatchObject({ kind: "executable", guidance: null, semgrep_yaml: "pattern: x" });
+  });
+
+  it("disables all inputs while a create is in flight", async () => {
+    m(api.createRule).mockImplementation(() => new Promise(() => {}));
+    render(<RuleForm projectId={null} onCreated={() => {}} />);
+    fillBasics();
+    fireEvent.change(screen.getByLabelText(/Semgrep YAML/), { target: { value: "pattern: x" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }));
+    await waitFor(() => expect(screen.getByLabelText("Key")).toBeDisabled());
+    expect(screen.getByLabelText("Title")).toBeDisabled();
+    expect(screen.getByLabelText(/Semgrep YAML/)).toBeDisabled();
+    expect(screen.getByLabelText("Kind")).toBeDisabled();
+  });
+
+  it("validate of a guidance rule says valid, and the result clears on edit", async () => {
+    m(api.validateRule).mockResolvedValue({ ok: true, canonical_yaml: null });
+    render(<RuleForm projectId={null} onCreated={() => {}} />);
+    fillBasics();
+    fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "guidance" } });
+    fireEvent.change(screen.getByLabelText(/Guidance/), { target: { value: "Be nice." } });
+    fireEvent.click(screen.getByRole("button", { name: "Validate" }));
+    expect(await screen.findByText("Valid guidance rule.")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Guidance/), { target: { value: "Be nicer." } });
+    expect(screen.queryByText("Valid guidance rule.")).not.toBeInTheDocument();
+  });
+
+  it("checks the title limit on the trimmed value", async () => {
+    m(api.createRule).mockResolvedValue(rule());
+    render(<RuleForm projectId={null} onCreated={() => {}} />);
+    fillBasics("no-eval", `  ${"t".repeat(120)}  `);
+    fireEvent.change(screen.getByLabelText(/Semgrep YAML/), { target: { value: "pattern: x" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }));
+    await waitFor(() => expect(api.createRule).toHaveBeenCalled());
+    expect(m(api.createRule).mock.calls[0][0].title).toBe("t".repeat(120));
   });
 
   it("create 409 shows the detail", async () => {

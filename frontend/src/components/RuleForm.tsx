@@ -43,7 +43,7 @@ function check(f: Fields, forCreate: boolean): Errors {
   const e: Errors = {};
   if (charCount(f.key) > LIMITS.key) e.key = tooLong("Key", LIMITS.key);
   else if ((forCreate || f.key !== "") && (!KEY_RE.test(f.key) || f.key.includes(".."))) e.key = KEY_MESSAGE;
-  if (charCount(f.title) > LIMITS.title) e.title = tooLong("Title", LIMITS.title);
+  if (charCount(f.title.trim()) > LIMITS.title) e.title = tooLong("Title", LIMITS.title);
   else if (forCreate && f.title.trim() === "") e.title = "Title is required.";
   if (f.kind === "guidance") {
     if (charCount(f.guidance) > LIMITS.guidance) e.guidance = tooLong("Guidance", LIMITS.guidance);
@@ -59,16 +59,31 @@ const EMPTY: Fields = { key: "", title: "", kind: "executable", ecosystem: "pyth
 
 type ValidateResult = { canonical: string | null } | undefined;
 
-export function RuleForm({ projectId, onCreated }: { projectId: string | null; onCreated: (r: Rule) => void }) {
+export function RuleForm({
+  projectId,
+  existing = [],
+  onCreated,
+}: {
+  projectId: string | null;
+  /** Rows currently listed for this scope; used to warn about replacing an org rule. */
+  existing?: Rule[];
+  onCreated: (r: Rule) => void;
+}) {
   const [f, setF] = useState<Fields>(EMPTY);
   const [errors, setErrors] = useState<Errors>({});
   const [error, setError] = useState<Error | undefined>(undefined);
   const [busy, setBusy] = useState<"create" | "validate" | undefined>(undefined);
   const [validated, setValidated] = useState<ValidateResult>(undefined);
+  const [confirming, setConfirming] = useState(false);
+
+  // In project scope a new rule with an org rule's key shadows it for this project.
+  const clash = projectId ? existing.find((r) => r.scope === "org" && r.key === f.key) : undefined;
+  const dropsCheck = clash?.kind === "executable" && f.kind === "guidance";
 
   function set<K extends keyof Fields>(k: K, v: Fields[K]) {
     setF((old) => ({ ...old, [k]: v }));
     setValidated(undefined); // a result for different text would be stale
+    setConfirming(false); // a confirmation was for different fields
   }
 
   async function validate() {
@@ -103,6 +118,15 @@ export function RuleForm({ projectId, onCreated }: { projectId: string | null; o
     setErrors(errs);
     setError(undefined);
     if (Object.keys(errs).length) return;
+    if (clash && !confirming) {
+      setConfirming(true); // the owner must confirm replacing the org rule
+      return;
+    }
+    await create();
+  }
+
+  async function create() {
+    setConfirming(false);
     const body: Record<string, unknown> = {};
     if (projectId) body.project_id = projectId;
     Object.assign(body, {
@@ -133,87 +157,105 @@ export function RuleForm({ projectId, onCreated }: { projectId: string | null; o
     <form onSubmit={submit} noValidate className="rule-form">
       <h2>New rule {projectId ? "(this project)" : "(organisation)"}</h2>
       <ErrorBox error={error} />
-      <p>
-        <label>
-          Key <input value={f.key} onChange={(e) => set("key", e.target.value)} />
-        </label>{" "}
-        <span className="marker">
-          {charCount(f.key)}/{LIMITS.key}
-        </span>
-      </p>
-      {fieldError("key")}
-      <p>
-        <label>
-          Title <input value={f.title} onChange={(e) => set("title", e.target.value)} />
-        </label>{" "}
-        <span className="marker">
-          {charCount(f.title)}/{LIMITS.title}
-        </span>
-      </p>
-      {fieldError("title")}
-      <p>
-        <label>
-          Kind{" "}
-          <select value={f.kind} onChange={(e) => set("kind", e.target.value as Kind)}>
-            {KINDS.map((k) => (
-              <option key={k} value={k}>
-                {k}
-              </option>
-            ))}
-          </select>
-        </label>{" "}
-        <label>
-          Ecosystem{" "}
-          <select value={f.ecosystem} onChange={(e) => set("ecosystem", e.target.value)}>
-            {ECOSYSTEMS.map((k) => (
-              <option key={k} value={k}>
-                {k}
-              </option>
-            ))}
-          </select>
-        </label>{" "}
-        <label>
-          Severity{" "}
-          <select value={f.severity} onChange={(e) => set("severity", e.target.value)}>
-            {SEVERITIES.map((k) => (
-              <option key={k} value={k}>
-                {k}
-              </option>
-            ))}
-          </select>
-        </label>
-      </p>
-      {f.kind === "guidance" ? (
-        <>
+      <fieldset disabled={busy === "create"} className="plain-fieldset">
+        <p>
           <label>
-            Guidance ({charCount(f.guidance)}/{LIMITS.guidance})
-            <textarea className="draft-text" rows={6} value={f.guidance} onChange={(e) => set("guidance", e.target.value)} />
-          </label>
-          {fieldError("guidance")}
-        </>
-      ) : (
-        <>
+            Key <input value={f.key} onChange={(e) => set("key", e.target.value)} />
+          </label>{" "}
+          <span className="marker">
+            {charCount(f.key)}/{LIMITS.key}
+          </span>
+        </p>
+        {fieldError("key")}
+        {clash && (
+          <p className="banner banner-warn" role="status">
+            This key exists in the organisation; your rule will replace it for this project.
+            {dropsCheck && " This removes the tool-confirmed check for this project."}
+          </p>
+        )}
+        <p>
           <label>
-            Semgrep YAML ({charCount(f.yaml)}/{LIMITS.yaml})
-            <textarea
-              className="draft-text"
-              rows={10}
-              spellCheck={false}
-              value={f.yaml}
-              onChange={(e) => set("yaml", e.target.value)}
-            />
+            Title <input value={f.title} onChange={(e) => set("title", e.target.value)} />
+          </label>{" "}
+          <span className="marker">
+            {charCount(f.title.trim())}/{LIMITS.title}
+          </span>
+        </p>
+        {fieldError("title")}
+        <p>
+          <label>
+            Kind{" "}
+            <select value={f.kind} onChange={(e) => set("kind", e.target.value as Kind)}>
+              {KINDS.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          </label>{" "}
+          <label>
+            Ecosystem{" "}
+            <select value={f.ecosystem} onChange={(e) => set("ecosystem", e.target.value)}>
+              {ECOSYSTEMS.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          </label>{" "}
+          <label>
+            Severity{" "}
+            <select value={f.severity} onChange={(e) => set("severity", e.target.value)}>
+              {SEVERITIES.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
           </label>
-          {fieldError("yaml")}
-        </>
-      )}
-      <div className="draft-bar">
-        <button type="button" onClick={validate} disabled={busy !== undefined}>
-          Validate
-        </button>
-        <button type="submit" disabled={busy !== undefined}>
-          Create rule
-        </button>
-      </div>
+        </p>
+        {f.kind === "guidance" ? (
+          <>
+            <label>
+              Guidance ({charCount(f.guidance)}/{LIMITS.guidance})
+              <textarea className="draft-text" rows={6} value={f.guidance} onChange={(e) => set("guidance", e.target.value)} />
+            </label>
+            {fieldError("guidance")}
+          </>
+        ) : (
+          <>
+            <label>
+              Semgrep YAML ({charCount(f.yaml)}/{LIMITS.yaml})
+              <textarea
+                className="draft-text"
+                rows={10}
+                spellCheck={false}
+                value={f.yaml}
+                onChange={(e) => set("yaml", e.target.value)}
+              />
+            </label>
+            {fieldError("yaml")}
+          </>
+        )}
+        <div className="draft-bar">
+          <button type="button" onClick={validate} disabled={busy !== undefined}>
+            Validate
+          </button>
+          <button type="submit" disabled={busy !== undefined}>
+            Create rule
+          </button>
+          {confirming && (
+            <span className="confirm-box">
+              <button type="button" onClick={create} disabled={busy !== undefined}>
+                Confirm replace
+              </button>{" "}
+              <button type="button" onClick={() => setConfirming(false)}>
+                Cancel create
+              </button>
+            </span>
+          )}
+        </div>
+      </fieldset>
       {validated &&
         (validated.canonical !== null ? (
           <div>
