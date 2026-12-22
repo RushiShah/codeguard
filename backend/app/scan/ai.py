@@ -654,7 +654,11 @@ def _store(
             prompt.dropped + prompt.truncated + prompt.not_sent,
         ))
     if ai.status != "done":
-        gaps.append(_gap("ai_not_run", 1, f"AI pass not run: {ai.status}"))
+        detail = (
+            "AI pass not run: secret scan incomplete"
+            if ai.error == "secret_scan_incomplete" else f"AI pass not run: {ai.status}"
+        )
+        gaps.append(_gap("ai_not_run", 1, detail))
 
     scan.ai_status = ai.status
     scan.ai_error = ai.error

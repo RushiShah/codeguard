@@ -181,3 +181,18 @@ def test_snippets_are_redacted_when_gitleaks_did_not_cover_them(
     md = export.render_markdown(
         detail, [report.ScanFindingOut.model_validate(r) for r in top], page.items)
     assert secret not in md
+
+
+def test_redaction_growth_is_rebounded(session, store, ctx, monkeypatch):
+    tok = "AKIA" + "ABCDEFGHIJKLMNOP"  # assembled shape of an AWS key id (20 chars)
+    title = (tok + " ") * 24  # 504 chars
+    lines = [f"x = '{tok}'" for _ in range(190)]  # ~ 1900 chars before redaction
+    snippet = "\n".join(lines)
+    use(monkeypatch, f("app.py", 1, title=title, snippet=snippet, why=title * 8))
+    scan = make_scan(session, store, ctx)
+    run_scan_tools(session, store, scan, SETTINGS, run=FakeRun())
+    assert scan.status == "running"
+    [fd] = rows(session, scan, ScanFinding)
+    assert len(fd.title) <= 512 and tok not in fd.title
+    assert len(fd.snippet) <= 2000 and tok not in fd.snippet
+    assert not fd.snippet.endswith("\n") and len(fd.why) <= 4000 and tok not in fd.why

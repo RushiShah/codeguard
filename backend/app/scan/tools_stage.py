@@ -27,10 +27,28 @@ def enqueue_scan(session: Session, scan: Scan) -> Job | None:
     return enqueue(session, "scan_tools", str(scan.id), {"scan_id": str(scan.id)})
 
 
-def _safe(text):
-    """Line-preserving redaction of stored tool text: the runner masks a snippet only
-    against the secret tool's lines, which are missing when that tool did not run."""
-    return redact_text(text) if isinstance(text, str) and text else text
+# The runner's bounds (``_TITLE_MAX``, ``_TEXT_MAX``, ``_SNIPPET_MAX``): redaction can
+# lengthen text (a token marker is longer than a short token), so re-bound afterwards.
+_TITLE_MAX = 512
+_TEXT_MAX = 4000
+_SNIPPET_MAX = 2000
+
+
+def _safe(text, limit: int, *, by_lines: bool = False):
+    """Line-preserving redaction of stored tool text (the runner masks a snippet only
+    against the secret tool's lines, which are missing when that tool did not run),
+    then re-bounded to ``limit``. ``by_lines`` drops whole trailing lines first."""
+    if not isinstance(text, str) or not text:
+        return text
+    out = redact_text(text)
+    if len(out) <= limit:
+        return out
+    if by_lines:
+        lines = out.split("\n")
+        while len(lines) > 1 and len("\n".join(lines)) > limit:
+            lines.pop()
+        out = "\n".join(lines)
+    return out[:limit]
 
 
 def run_scan_tools(
@@ -84,11 +102,11 @@ def run_scan_tools(
             session.add(ScanFinding(
                 organization_id=scan.organization_id, scan_id=scan.id, tool=r.tool,
                 rule_id=fd.rule_id, severity=fd.severity, confidence=fd.confidence,
-                source="tool_confirmed", title=_safe(fd.title),
-                description=_safe(fd.description),
+                source="tool_confirmed", title=_safe(fd.title, _TITLE_MAX),
+                description=_safe(fd.description, _TEXT_MAX),
                 path=fd.path, start_line=fd.start_line, end_line=fd.end_line,
-                snippet=_safe(fd.snippet), why=_safe(fd.why),
-                suggested_fix=_safe(fd.suggested_fix),
+                snippet=_safe(fd.snippet, _SNIPPET_MAX, by_lines=True), why=_safe(fd.why, _TEXT_MAX),
+                suggested_fix=_safe(fd.suggested_fix, _TEXT_MAX),
                 fingerprint=sf.fingerprint, triage=None, hotspot_rank=None,
             ))
     scan.gaps = compute_tool_gaps(files, results, cap)

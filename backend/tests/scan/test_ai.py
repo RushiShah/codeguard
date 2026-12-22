@@ -182,7 +182,7 @@ def assert_secret_scan_blocked(session, scan, p):
     assert (scan.status, scan.ai_status, scan.ai_error) == (
         "ready", "unavailable", "secret_scan_incomplete")
     [gap] = [g for g in scan.gaps if g["kind"] == "ai_not_run"]
-    assert "unavailable" in gap["detail"]
+    assert gap["detail"] == "AI pass not run: secret scan incomplete"
     assert usage(session, scan) == []
 
 
@@ -504,7 +504,6 @@ def test_empty_hotspot_file_counts_as_not_sent(session, store, ctx):
     scan = setup(session, store, ctx, files=files)
     add_finding(session, scan, "src/empty.py", 1)
     p = Provider(empty_reply())
-    go(session, store, scan, p)
-    kinds = [g for g in scan.gaps if g["kind"] == "ai_partial"]
-    if kinds:  # an empty file may not rank as a hotspot at all
-        assert "src/empty.py" in kinds[0]["examples"] and "1 not sent" in kinds[0]["detail"]
+    go(session, store, scan, p, Settings(ai_provider="anthropic"))
+    [gap] = [g for g in scan.gaps if g["kind"] == "ai_partial"]
+    assert "src/empty.py" in gap["examples"] and "not sent" in gap["detail"]

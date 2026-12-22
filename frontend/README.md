@@ -98,6 +98,9 @@ buffers up to 210 MB of any in-flight request body the middleware covers (includ
 unauthenticated requests) before the Host check runs; that is acceptable for localhost
 personal use.
 
+The scan AI pass fails closed: a deployment whose `TOOLS_ENABLED` leaves out gitleaks never
+runs the AI review, because the secret scan must complete first.
+
 **Markdown export.** `GET /api/backend/scans/<id>/export.md` returns `text/markdown` with
 `nosniff`; the page links to it with the `download` attribute.
 
