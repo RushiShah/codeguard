@@ -42,3 +42,38 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .badge-medium { background: var(--sev-medium); }
 .badge-low { background: var(--sev-low); }
 .badge-info { background: var(--sev-info); }
+.badge-neutral { background: var(--muted); }
+
+.error-box {
+  border: 1px solid var(--sev-critical);
+  background: #fdf2f2;
+  color: var(--sev-critical);
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+  margin: 0.5rem 0;
+}
+
+.shell-header {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  padding: 0.6rem 1.25rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.shell-header nav { display: flex; gap: 1rem; flex: 1; }
+.shell-main { padding: 1.25rem; max-width: 1100px; margin: 0 auto; }
+
+.login { display: flex; justify-content: center; padding-top: 15vh; }
+.login form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  width: 320px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1.5rem;
+}
+.login h1 { margin: 0 0 0.5rem; font-size: 1.25rem; }
+.login input { padding: 0.4rem; }
