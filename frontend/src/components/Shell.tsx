@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState, type ReactNode } from "react";
-import { navigate } from "@/lib/nav";
+import { NAV_ITEMS, navigate } from "@/lib/nav";
 
 export function Shell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
@@ -34,9 +34,14 @@ export function Shell({ children }: { children: ReactNode }) {
       <header className="shell-header">
         <strong>CodeGuard</strong>
         <nav aria-label="Main">
-          <Link href="/">Inbox</Link>
-          <Link href="/projects">Projects</Link>
-          <Link href="/standards">Standards</Link>
+          {NAV_ITEMS.map((item) => {
+            const current = item.href === "/" ? pathname === "/" : pathname === item.href || !!pathname?.startsWith(`${item.href}/`);
+            return (
+              <Link key={item.href} href={item.href} aria-current={current ? "page" : undefined}>
+                {item.label}
+              </Link>
+            );
+          })}
         </nav>
         <button type="button" onClick={signOut} disabled={busy}>
           Sign out
