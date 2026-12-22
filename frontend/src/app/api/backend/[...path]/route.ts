@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { COOKIE_NAME, backendUrl } from "@/lib/config";
-import { BACKEND_TIMEOUT_MS, buildTarget, csrfOk, isTimeoutError, validateProxyPath } from "@/lib/proxy";
+import { buildTarget, csrfOk, isTimeoutError, proxyTimeoutMs, validateProxyPath } from "@/lib/proxy";
 import { SECURITY_HEADERS, clearSessionCookie, configuredHosts, json, requestOrigin } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
@@ -40,7 +40,7 @@ async function handle(req: NextRequest, ctx: Ctx): Promise<NextResponse> {
     headers,
     cache: "no-store",
     redirect: "manual",
-    signal: AbortSignal.timeout(BACKEND_TIMEOUT_MS),
+    signal: AbortSignal.timeout(proxyTimeoutMs(path, method)),
   };
   if (hasBody) {
     init.body = req.body; // streamed, not buffered

@@ -172,3 +172,111 @@ describe("api", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
+
+describe("scan and snapshot api", () => {
+  it("snapshots / scans / projectScans / scan / scanTop / scanFindings hit the right urls", async () => {
+    const { api } = await load();
+    fetchMock.mockImplementation(async () => json([]));
+    await api.snapshots(ID);
+    await api.scans();
+    await api.projectScans(ID);
+    await api.scan(ID);
+    await api.scanTop(ID, 5);
+    await api.scanTop(ID);
+    await api.scanFindings(ID, { severity: "high", source: "tool_confirmed", tool: "ai", q: "a b", includeFalsePositives: true, limit: 20, offset: 40 });
+    await api.scanFindings(ID, {});
+    const urls = fetchMock.mock.calls.map((c) => c[0]);
+    expect(urls).toEqual([
+      `/api/backend/projects/${ID}/snapshots`,
+      "/api/backend/scans",
+      `/api/backend/projects/${ID}/scans`,
+      `/api/backend/scans/${ID}`,
+      `/api/backend/scans/${ID}/top?limit=5`,
+      `/api/backend/scans/${ID}/top`,
+      `/api/backend/scans/${ID}/findings?severity=high&source=tool_confirmed&tool=ai&q=a%20b&include_false_positives=true&limit=20&offset=40`,
+      `/api/backend/scans/${ID}/findings`,
+    ]);
+  });
+
+  it("createScan posts snapshot_id or an empty object", async () => {
+    const { api } = await load();
+    fetchMock.mockImplementation(async () => json({ id: ID2 }, 201));
+    await api.createScan(ID, ID2);
+    await api.createScan(ID);
+    expect(fetchMock.mock.calls[0][0]).toBe(`/api/backend/projects/${ID}/scans`);
+    expect(fetchMock.mock.calls[0][1].method).toBe("POST");
+    expect(fetchMock.mock.calls[0][1].body).toBe(JSON.stringify({ snapshot_id: ID2 }));
+    expect(fetchMock.mock.calls[1][1].body).toBe("{}");
+  });
+
+  it("snapshotFromGithub posts the ref or an empty object", async () => {
+    const { api } = await load();
+    fetchMock.mockImplementation(async () => json({ id: ID2 }, 201));
+    await api.snapshotFromGithub(ID, "main");
+    await api.snapshotFromGithub(ID);
+    expect(fetchMock.mock.calls[0][0]).toBe(`/api/backend/projects/${ID}/snapshots/github`);
+    expect(fetchMock.mock.calls[0][1].body).toBe('{"ref":"main"}');
+    expect(fetchMock.mock.calls[1][1].body).toBe("{}");
+  });
+
+  it("rejects malformed ids without fetching", async () => {
+    const { api, ApiError } = await load();
+    const bad = "../x";
+    const calls = [
+      api.snapshots(bad), api.uploadZip(bad, new File(["x"], "a.zip")), api.snapshotFromGithub(bad),
+      api.createScan(bad), api.createScan(ID, bad), api.projectScans(bad), api.scan(bad),
+      api.scanTop(bad), api.scanFindings(bad, {}),
+    ];
+    for (const c of calls) await expect(c).rejects.toBeInstanceOf(ApiError);
+    expect(() => api.scanExportUrl(bad)).toThrow(ApiError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("scanExportUrl is a same-origin path", async () => {
+    const { api } = await load();
+    expect(api.scanExportUrl(ID)).toBe(`/api/backend/scans/${ID}/export.md`);
+  });
+});
+
+describe("uploadZip", () => {
+  it("sends multipart field file with CSRF and no content-type", async () => {
+    const { api } = await load();
+    fetchMock.mockResolvedValue(json({ id: ID2 }, 201));
+    const file = new File(["zipdata"], "repo.zip", { type: "application/zip" });
+    await api.uploadZip(ID, file);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(`/api/backend/projects/${ID}/snapshots/zip`);
+    expect(init.method).toBe("POST");
+    expect(init.credentials).toBe("same-origin");
+    const h = new Headers(init.headers);
+    expect(h.get("x-cg-csrf")).toBe("1");
+    expect(h.has("content-type")).toBe(false);
+    expect(init.body).toBeInstanceOf(FormData);
+    expect((init.body as FormData).get("file")).toBeInstanceOf(File);
+    expect(((init.body as FormData).get("file") as File).name).toBe("repo.zip");
+  });
+
+  it("rejects files over 200 MB locally", async () => {
+    const { api } = await load();
+    const big = { size: 200 * 1024 * 1024 + 1, name: "a.zip" } as File;
+    const err = (await api.uploadZip(ID, big).catch((e: unknown) => e)) as { status: number; detail: string };
+    expect(err.status).toBe(413);
+    expect(err.detail).toBe("Archive is too large (200 MB max)");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([413, 422])("throws ApiError with backend detail on %i", async (status) => {
+    const { api } = await load();
+    fetchMock.mockResolvedValue(json({ detail: "bad archive" }, status));
+    const err = (await api.uploadZip(ID, new File(["x"], "a.zip")).catch((e: unknown) => e)) as { status: number; detail: string };
+    expect(err.status).toBe(status);
+    expect(err.detail).toBe("bad archive");
+  });
+
+  it("redirects to /login on 401", async () => {
+    const { api } = await load();
+    fetchMock.mockResolvedValue(json({ detail: "x" }, 401));
+    await expect(api.uploadZip(ID, new File(["x"], "a.zip"))).rejects.toMatchObject({ status: 401 });
+    expect(assign).toHaveBeenCalledWith("/login");
+  });
+});

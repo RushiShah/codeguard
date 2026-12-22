@@ -6,6 +6,8 @@ import {
   csrfOk,
   decodeJwtMaxAge,
   hostAllowed,
+  proxyTimeoutMs,
+  BACKEND_TIMEOUT_MS,
   validateProxyPath,
 } from "@/lib/proxy";
 
@@ -20,6 +22,8 @@ describe("validateProxyPath", () => {
     [["pulls", UUID], `pulls/${UUID}`],
     [["standards", "packs"], "standards/packs"],
     [["snapshots", UUID], `snapshots/${UUID}`],
+    [["scans", UUID, "top"], `scans/${UUID}/top`],
+    [["scans", UUID, "export.md"], `scans/${UUID}/export.md`],
   ])("accepts %j", (segments, expected) => {
     expect(validateProxyPath(segments)).toBe(expected);
   });
@@ -29,6 +33,7 @@ describe("validateProxyPath", () => {
     [["."]],
     [["projects", "..", "x"]],
     [["projects", "."]],
+    [["scans", "..", "x"]],
     [["projects%2e%2e"]],
     [["projects", "%2e%2e"]],
     [["a/b"]],
@@ -210,5 +215,23 @@ describe("allowedHosts", () => {
 
   it("parses a comma list, trimmed and lower-cased, ignoring empty entries", () => {
     expect(allowedHosts(" Dash.LAN , ,localhost,")).toEqual(["dash.lan", "localhost"]);
+  });
+});
+
+describe("proxyTimeoutMs", () => {
+  it.each([
+    [["projects", UUID, "snapshots", "zip"], "POST"],
+    [["projects", UUID, "snapshots", "github"], "post"],
+  ])("is 300s for %j", (segs, method) => {
+    expect(proxyTimeoutMs(segs.join("/"), method)).toBe(300_000);
+  });
+  it.each([
+    [`projects/${UUID}/snapshots/zip`, "GET"],
+    [`projects/${UUID}/snapshots`, "POST"],
+    [`projects/${UUID}/scans`, "POST"],
+    [`projects/${UUID}/snapshots/zip/x`, "POST"],
+    [`scans/${UUID}`, "GET"],
+  ])("is the default for %s %s", (path, method) => {
+    expect(proxyTimeoutMs(path, method)).toBe(BACKEND_TIMEOUT_MS);
   });
 });
