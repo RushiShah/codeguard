@@ -1,0 +1,130 @@
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --border: #d9dde3;
+  --text: #1c2430;
+  --muted: #5b6676;
+  --accent: #2456d6;
+
+  --sev-critical: #8a1c1c;
+  --sev-high: #c2410c;
+  --sev-medium: #a16207;
+  --sev-low: #1d6f42;
+  --sev-info: #475569;
+}
+
+* { box-sizing: border-box; }
+
+html, body { margin: 0; padding: 0; }
+
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+}
+
+a { color: var(--accent); }
+
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.badge {
+  display: inline-block;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #fff;
+  background: var(--sev-info);
+}
+.badge-critical { background: var(--sev-critical); }
+.badge-high { background: var(--sev-high); }
+.badge-medium { background: var(--sev-medium); }
+.badge-low { background: var(--sev-low); }
+.badge-info { background: var(--sev-info); }
+.badge-neutral { background: var(--muted); }
+
+.error-box {
+  border: 1px solid var(--sev-critical);
+  background: #fdf2f2;
+  color: var(--sev-critical);
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+  margin: 0.5rem 0;
+}
+
+.shell-header {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  padding: 0.6rem 1.25rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.shell-header nav { display: flex; gap: 1rem; flex: 1; }
+.shell-main { padding: 1.25rem; max-width: 1100px; margin: 0 auto; }
+
+.login { display: flex; justify-content: center; padding-top: 15vh; }
+.login form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  width: 320px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1.5rem;
+}
+.login h1 { margin: 0 0 0.5rem; font-size: 1.25rem; }
+.login input { padding: 0.4rem; }
+
+.page-head { display: flex; align-items: center; justify-content: space-between; }
+.inbox-table { width: 100%; border-collapse: collapse; background: var(--surface); }
+.inbox-table th, .inbox-table td { text-align: left; padding: 0.5rem; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.inbox-table .truncate { display: inline-block; max-width: 28rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.marker { display: inline-block; margin-right: 0.5rem; font-size: 0.75rem; color: var(--muted); }
+.muted { color: var(--muted); }
+.poll-list { list-style: none; padding: 0; display: flex; gap: 1rem; flex-wrap: wrap; }
+
+.review-header { margin-bottom: 1rem; }
+.review-title { margin: 0.25rem 0; overflow-wrap: anywhere; }
+.reasons { margin: 0.25rem 0 0.5rem; padding-left: 1.25rem; }
+.banner { border: 1px solid var(--border); background: var(--surface); padding: 0.5rem 0.75rem; border-radius: 6px; margin: 0.5rem 0; }
+.banner-warn { border-color: var(--sev-medium); background: #fffbeb; }
+.ai-box { border: 1px dashed var(--muted); background: var(--surface); padding: 0.5rem 0.75rem; border-radius: 6px; margin: 0.5rem 0; }
+.ai-box h2 { font-size: 0.9rem; margin: 0; color: var(--muted); }
+.revision-bar { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin: 0.5rem 0; }
+.posting-slot { border: 1px dashed var(--border); padding: 0.5rem 0.75rem; border-radius: 6px; margin: 1rem 0; }
+.filters { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.5rem; }
+.finding-group h3 { font-size: 0.95rem; margin: 1rem 0 0.25rem; }
+.finding { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.75rem; margin: 0.5rem 0; }
+.finding.muted { opacity: 0.7; }
+.finding-title { margin: 0.25rem 0; overflow-wrap: anywhere; }
+.finding-loc { overflow-wrap: anywhere; }
+.source { font-size: 0.75rem; font-weight: 600; }
+.source-ai { color: var(--sev-medium); }
+.triage { font-size: 0.75rem; border: 1px solid var(--border); border-radius: 999px; padding: 0 0.4rem; }
+.triage-muted { color: var(--muted); }
+.snippet { background: var(--bg); border: 1px solid var(--border); padding: 0.4rem; border-radius: 4px; font-size: 0.85rem; }
+.files-table { width: 100%; border-collapse: collapse; background: var(--surface); }
+.files-table th, .files-table td { text-align: left; padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--border); }
+.files-table .truncate { display: inline-block; max-width: 40rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.files-table .add { color: var(--sev-low); }
+.files-table .del { color: var(--sev-critical); }
+.tool-runs { list-style: none; padding: 0; }
+.draft-text { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; font-size: 0.85rem; padding: 0.4rem; }
+.draft-bar, .approve-bar { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin: 0.5rem 0; }
+.unsaved { color: var(--sev-medium); font-weight: 600; }
+.field-error { color: var(--sev-critical); margin: 0.25rem 0; }
+.preview-body { background: var(--bg); border: 1px solid var(--border); padding: 0.5rem; border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30rem; overflow: auto; }
+.inline-list, .posted-inline { list-style: none; padding: 0; }
+.inline-item { border-bottom: 1px solid var(--border); padding: 0.35rem 0; }
+.reason { font-size: 0.8rem; color: var(--muted); font-style: italic; }
+.confirm-box button { margin-top: 0.25rem; }
+.text-block { background: var(--bg); border: 1px solid var(--border); padding: 0.4rem; border-radius: 4px; font-size: 0.85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pack-list { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: 0.75rem; }
+.pack-list li { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.75rem; }
+.rule-table .rule-key { font-family: ui-monospace, monospace; font-size: 0.85rem; overflow-wrap: anywhere; }
+.rule-table .rule-title { overflow-wrap: anywhere; max-width: 22rem; }
+.rule-form { margin-top: 1.5rem; }
+.plain-fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
