@@ -13,6 +13,13 @@ Verified against semgrep/semgrep:1.99.0 under the sandbox hardening:
 - Exit 0 with or without findings (no ``--error``); a run prints one JSON object with
   ``results`` and ``errors``. A crash prints nothing (exit 1 for the HOME crash above), so
   empty stdout is a failure, never "no findings".
+- Owner standards (Plan 3B) are mounted at ``/standards`` and added with a second
+  ``--config /standards`` before ``/src``; their ``check_id`` is
+  ``standards.standards.<key>`` (verified live), normalised to ``standards.<key>``. Their
+  finding title is the rule's ``message`` (the owner's validated title, which may not
+  hold a ``$X`` placeholder, so no scanned code is substituted into it). A standards rule
+  that semgrep cannot load makes it exit 2 while still printing every other rule's
+  results; ``accepts_exit`` accepts exactly that case and the runner records a count.
 - ``extra.lines`` holds the matched source (OSS may say ``requires login`` instead; then
   the snippet is left empty for the runner to re-slice from the snapshot).
 """
@@ -47,7 +54,14 @@ _NATIVE_SEVERITY = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
 _CONFIDENCES = ("high", "medium", "low")
 _GENERIC_WHY = "Semgrep matched a code pattern associated with a security problem."
 _PREFIX = "codeguard."
+_STD = "standards."
+_STD_MOUNT = _STD + _STD
 _NO_LINES = "requires login"
+# Semgrep exits 2 when a rule in the config does not load ("Rule parse error", for example
+# a pattern that does not parse as the rule's language) yet still scans with every other
+# rule and prints the full report. Our validator cannot parse patterns, so an owner rule
+# can reach that state; it must not discard the built-in security findings.
+_RULE_LOAD_EXIT = 2
 # paths.skipped reasons that are deliberate (our --exclude list, .git, files no rule
 # targets), not coverage gaps.
 _EXPECTED_SKIPS = frozenset({
@@ -73,13 +87,25 @@ def _dict(value: object) -> dict:
 
 
 def _rule_id(check_id: object) -> str:
-    """The id from its ``codeguard.`` segment on; the whole id if there is none."""
+    """Our rule id from a ``check_id`` that carries the config path as a prefix.
+
+    Owner standards mounted at ``/standards`` arrive as ``standards.standards.<key>``
+    (verified live); one ``standards.`` is the mount prefix. Otherwise the id runs from
+    its first ``standards.`` segment, then from its ``codeguard.`` segment; the whole id
+    if there is neither. Standards are checked first so an owner key such as
+    ``codeguard.x`` can never pass for a built-in rule.
+    """
     if not isinstance(check_id, str) or not check_id:
         return ""
-    if check_id.startswith(_PREFIX):
-        return check_id
-    i = check_id.find("." + _PREFIX)
-    return check_id[i + 1 :] if i >= 0 else check_id
+    if check_id.startswith(_STD_MOUNT):
+        return check_id[len(_STD) :]
+    for prefix in (_STD, _PREFIX):
+        if check_id.startswith(prefix):
+            return check_id
+        i = check_id.find("." + prefix)
+        if i >= 0:
+            return check_id[i + 1 :]
+    return check_id
 
 
 def _snippet(lines: object) -> str:
@@ -98,11 +124,30 @@ def _text(value: object) -> str:
     return bounded(value, _TEXT_MAX) if isinstance(value, str) else ""
 
 
+def _report(stdout: bytes) -> dict:
+    data = json.loads(stdout.decode("utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def _errors(data: dict) -> list:
+    errors = data.get("errors")
+    return errors if isinstance(errors, list) else []
+
+
+def _is_standards_rule_error(item: object) -> bool:
+    """A pathless error naming one owner standards rule (a rule that did not load)."""
+    if not isinstance(item, dict) or item.get("path"):
+        return False
+    return _rule_id(item.get("rule_id")).startswith(_STD)
+
+
 class SemgrepAdapter:
     name = "semgrep"
     uses_rules = True
     ok_exit_codes = frozenset({0, 1})
     mask_paths: tuple[str, ...] = ()
+    # Inserted before "/src" when the run has owner standards mounted at /standards.
+    standards_args: tuple[str, ...] = ("--config", "/standards")
     # Passed as ContainerSpec.env: a writable HOME on the container's tmpfs.
     env = MappingProxyType({"HOME": "/tmp"})
 
@@ -139,13 +184,12 @@ class SemgrepAdapter:
         with ``--quiet``), so files over ``--max-target-bytes`` are not counted (verified
         live); the key is still read in case a version reports it.
         """
-        data = json.loads(stdout.decode("utf-8"))
-        if not isinstance(data, dict):
-            return 0
+        data = _report(stdout)
         paths: set[str] = set()
         pathless = 0
-        errors = data.get("errors")
-        for item in errors if isinstance(errors, list) else ():
+        for item in _errors(data):
+            if _is_standards_rule_error(item):
+                continue  # counted by standards_rule_errors, not a coverage gap
             path = item.get("path") if isinstance(item, dict) else None
             if isinstance(path, str) and path:
                 paths.add(path)
@@ -159,6 +203,32 @@ class SemgrepAdapter:
             if isinstance(path, str) and path:
                 paths.add(path)
         return len(paths) + pathless
+
+    def standards_rule_errors(self, stdout: bytes) -> int:
+        """Distinct owner standards rules semgrep could not load (count only)."""
+        ids = {
+            _rule_id(item.get("rule_id"))
+            for item in _errors(_report(stdout))
+            if _is_standards_rule_error(item)
+        }
+        return len(ids)
+
+    def accepts_exit(self, exit_code: object, stdout: bytes) -> bool:
+        """Exit 2 is accepted only for a full report whose every error-level entry is an
+        owner standards rule that did not load (verified live: semgrep 1.99 still scans
+        with the other rules and prints all their results)."""
+        if exit_code != _RULE_LOAD_EXIT:
+            return False
+        try:
+            data = _report(stdout)
+        except ValueError:
+            return False
+        if not isinstance(data.get("results"), list):
+            return False
+        fatal = [
+            e for e in _errors(data) if not isinstance(e, dict) or e.get("level") != "warn"
+        ]
+        return bool(fatal) and all(_is_standards_rule_error(e) for e in fatal)
 
     def _finding(self, item: object) -> ToolFinding | None:
         if not isinstance(item, dict):
@@ -175,12 +245,17 @@ class SemgrepAdapter:
         fallback = _NATIVE_SEVERITY.get(native.upper() if isinstance(native, str) else "", "medium")
         rule_id = bounded(_rule_id(item.get("check_id")), _RULE_MAX) or "unknown"
         fix = _text(extra.get("fix")) or _text(meta.get("fix"))
+        title = bounded(rule_id.rsplit(".", 1)[-1], _TITLE_MAX) or "unknown"
+        if rule_id.startswith(_STD):
+            # The message of an owner rule is its validated title, which may not hold a
+            # $X placeholder, so semgrep substitutes no scanned code into it.
+            title = bounded(_text(extra.get("message")), _TITLE_MAX) or title
 
         return ToolFinding(
             tool=self.name,
             rule_id=rule_id,
             severity=norm_severity(meta.get("severity"), fallback),
-            title=bounded(rule_id.rsplit(".", 1)[-1], _TITLE_MAX) or "unknown",
+            title=title,
             description=_text(extra.get("message")),
             path=path,
             start_line=start,

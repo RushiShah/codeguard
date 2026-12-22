@@ -15,10 +15,17 @@ scanned (``scan_gaps``), are counted in ``ToolRun.error`` while the status stays
 findings keep the adapter's redacted snippet and are never re-sliced from the snapshot;
 in every other tool's snippet, each line a secret finding covers (this run's, or any
 stored row of a secret tool, even one being re-run) is replaced by a fixed marker line.
+
+Owner standards (Plan 3B): when an adapter declares ``standards_args`` and the project has
+active executable rules, the canonical rule files are written once per run into a fresh
+directory under ``settings.standards_tmp_dir`` (never inside the snapshot store), mounted
+read-only at ``/standards`` for those adapters only, and removed in a ``finally``. If they
+cannot be prepared the tool still runs without them and ``ToolRun.error`` says so.
 """
 
 import hashlib
 import logging
+import shutil
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -30,7 +37,15 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.ingestion.collisions import path_key
 from app.ingestion.store import SnapshotStore
-from app.models import Finding, PullRequestFile, PullRequestRevision, SnapshotFile, ToolRun
+from app.models import (
+    Finding,
+    Project,
+    PullRequest,
+    PullRequestFile,
+    PullRequestRevision,
+    SnapshotFile,
+    ToolRun,
+)
 from app.review.tools import gitleaks, ruff, semgrep
 from app.review.tools.normalize import (
     SEVERITIES,
@@ -39,8 +54,9 @@ from app.review.tools.normalize import (
     line_slice,
     norm_severity,
 )
-from app.review.tools.sandbox import resolve_rules_dir, run_container
+from app.review.tools.sandbox import resolve_rules_dir, resolve_standards_tmp_dir, run_container
 from app.review.tools.types import ContainerResult, ContainerSpec, ToolAdapter, ToolFinding
+from app.standards.service import write_standards_dir
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +83,9 @@ ERR_UNPARSEABLE = "unparseable tool output"
 ERR_BUDGET = "time budget exhausted"
 ERR_NO_SNAPSHOT_DIR = "snapshot directory not available"
 ERR_COVERAGE_UNKNOWN = "scan coverage unknown"
+# Owner standards could not be prepared (bad standards_tmp_dir, a directory inside the
+# snapshot store, a write failure): the tool ran without them.
+ERR_STANDARDS_NOT_APPLIED = "standards rules not applied"
 # Lines beyond start that a finding on a binary-flagged (unread) file may claim.
 _BINARY_MAX_SPAN = 200
 # Replaces, in other tools' snippets, every line on which a secret tool found a secret.
@@ -94,6 +113,9 @@ class _Outcome:
     # dropped because their snapshot file could not be read.
     scan_gaps: int | None = 0
     unreadable: int = 0
+    # Owner standards: rules the tool could not load, and whether they were not applied.
+    rule_errors: int = 0
+    standards_missing: bool = False
 
 
 def _unavailable_error(image: str) -> str:
@@ -335,13 +357,26 @@ def _run_one(
     if result.status != "ok":
         return failed("failed", ERR_FAILED)
     if result.exit_code not in adapter.ok_exit_codes:
-        return failed("failed", f"tool exited with code {result.exit_code}")
+        accepts = getattr(adapter, "accepts_exit", None)
+        try:
+            accepted = accepts is not None and accepts(result.exit_code, result.stdout) is True
+        except Exception:
+            accepted = False
+        if not accepted:
+            return failed("failed", f"tool exited with code {result.exit_code}")
     try:
         parsed = list(adapter.parse(result.stdout))
     except Exception as exc:  # hostile output can break a parser in any way
         log.warning("tools: %s output unparseable (%s)", tool, type(exc).__name__)
         return failed("failed", ERR_UNPARSEABLE)
     outcome = _Outcome(tool, "ok", duration)
+    rule_hook = getattr(adapter, "standards_rule_errors", None)
+    if rule_hook is not None:
+        try:
+            errors = rule_hook(result.stdout)
+        except Exception:
+            errors = 0
+        outcome.rule_errors = errors if _int(errors) and errors > 0 else 0
     hook = getattr(adapter, "scan_gaps", None)
     if hook is not None:
         try:
@@ -356,6 +391,10 @@ def _run_one(
 def _ok_error(outcome: _Outcome) -> str | None:
     """Fixed-string coverage notes for an ok run (counts only), or None."""
     parts: list[str] = []
+    if outcome.standards_missing:
+        parts.append(ERR_STANDARDS_NOT_APPLIED)
+    if outcome.rule_errors:
+        parts.append(f"{outcome.rule_errors} standards rule(s) failed to load")
     if outcome.scan_gaps is None:
         parts.append(ERR_COVERAGE_UNKNOWN)
     elif outcome.scan_gaps:
@@ -440,6 +479,94 @@ def run_tools(
         src_dir = None
     rules_dir = resolve_rules_dir(settings)
 
+    # Owner standards: written once per run, after the data load and before the first
+    # container, and always removed afterwards.
+    standards_dir: Path | None = None
+    standards_missing = False
+    if src_dir is not None and settings.standards_enabled and any(
+        _standards_args(a) for a in selected
+    ):
+        try:
+            standards_dir = _write_standards(session, store, revision, settings)
+        except (OSError, ValueError) as exc:
+            # Type name only: the message can carry paths.
+            log.warning("tools: standards rules not prepared (%s)", type(exc).__name__)
+            standards_missing = True
+    try:
+        runs = _run_all(
+            selected, names, settings, src_dir, rules_dir, paths_by_key, standards_dir,
+            standards_missing, started, clock, run,
+        )
+    finally:
+        if standards_dir is not None:
+            _remove_standards(standards_dir)
+    _store(session, revision, names, runs, files, ranges, secret_lines, settings)
+
+
+def _standards_args(adapter: ToolAdapter) -> tuple[str, ...]:
+    args = getattr(adapter, "standards_args", None) or ()
+    return tuple(a for a in args if isinstance(a, str))
+
+
+def _with_standards(args: list[str], extra: tuple[str, ...]) -> list[str]:
+    """``extra`` inserted immediately before the final ``/src`` argument (else appended)."""
+    if args and args[-1] == "/src":
+        return [*args[:-1], *extra, "/src"]
+    return [*args, *extra]
+
+
+def _inside(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _overlaps(a: Path, b: Path) -> bool:
+    """Same directory, or one inside the other (either way)."""
+    return _inside(a, b) or _inside(b, a)
+
+
+def _write_standards(
+    session: Session, store: SnapshotStore, revision: PullRequestRevision, settings: Settings
+) -> Path | None:
+    """This run's standards directory, or None when there is nothing to apply. ValueError
+    for an unusable ``standards_tmp_dir``: one inside the snapshot store, or overlapping the
+    bundled rules directory (the same, a parent or a child of it).
+
+    The ecosystem filter uses the revision's own snapshot (the PR head being scanned)."""
+    parent = resolve_standards_tmp_dir(settings).resolve()
+    store_root = getattr(store, "root", None)
+    if isinstance(store_root, Path) and _inside(parent, store_root.resolve()):
+        raise ValueError("standards_tmp_dir overlaps the snapshot store")
+    if _overlaps(parent, resolve_rules_dir(settings).resolve()):
+        raise ValueError("standards_tmp_dir overlaps the rules directory")
+    pr = session.get(PullRequest, revision.pull_request_id)
+    project = session.get(Project, pr.project_id) if pr is not None else None
+    if project is None or project.organization_id != revision.organization_id:
+        return None
+    return write_standards_dir(
+        session, project, parent, settings=settings, snapshot_id=revision.snapshot_id
+    )
+
+
+def _remove_standards(path: Path) -> None:
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        log.warning("tools: standards cleanup failed (%s)", type(exc).__name__)
+
+
+def _run_all(
+    selected: list[ToolAdapter],
+    names: list[str],
+    settings: Settings,
+    src_dir: Path | None,
+    rules_dir: Path,
+    paths_by_key: dict[str, list[str]],
+    standards_dir: Path | None,
+    standards_missing: bool,
+    started: float,
+    clock: Callable[[], float],
+    run: Callable[[ContainerSpec, Settings], ContainerResult],
+) -> list[tuple[_Outcome, list[ToolFinding] | None]]:
     runs: list[tuple[_Outcome, list[ToolFinding] | None]] = []
     for adapter, tool in zip(selected, names):
         if src_dir is None:
@@ -465,16 +592,37 @@ def run_tools(
             # resolve (a mount over a missing target fails the run).
             if p not in masks and _host_has_file(src_dir, p):
                 masks.append(p)
+        args = adapter.spec_args(settings)
+        extra = _standards_args(adapter)
+        mount = standards_dir if extra and standards_dir is not None else None
+        if mount is not None:
+            args = _with_standards(args, extra)
         spec = ContainerSpec(
             image=adapter.image(settings),
-            args=adapter.spec_args(settings),
+            args=args,
             src_dir=src_dir,
             rules_dir=rules_dir if adapter.uses_rules else None,
             mask_files=masks,
             env=dict(getattr(adapter, "env", None) or {}),
+            standards_dir=mount,
         )
-        runs.append(_run_one(adapter, settings, spec, run))
+        outcome, parsed = _run_one(adapter, settings, spec, run)
+        if extra and standards_missing:
+            outcome.standards_missing = True
+        runs.append((outcome, parsed))
+    return runs
 
+
+def _store(
+    session: Session,
+    revision: PullRequestRevision,
+    names: list[str],
+    runs: list[tuple[_Outcome, list[ToolFinding] | None]],
+    files: _Files,
+    ranges: dict[str, list[tuple[int, int]]],
+    secret_lines: SecretLines,
+    settings: Settings,
+) -> None:
     # Every validated secret finding counts, including ones the cap or dedupe drops later.
     for outcome, parsed in runs:
         for raw in parsed or ():

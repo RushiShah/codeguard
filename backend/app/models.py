@@ -329,12 +329,71 @@ class PostedComment(_Common, Base):
     posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class StandardRule(_Common, Base):
+    __tablename__ = "standard_rules"
+    __table_args__ = (
+        CheckConstraint("kind in ('executable','guidance')", name="ck_standard_rules_kind"),
+        CheckConstraint(
+            "ecosystem in ('python','js_ts','php','dart')", name="ck_standard_rules_ecosystem"
+        ),
+        CheckConstraint(
+            "severity in ('critical','high','medium','low','info')",
+            name="ck_standard_rules_severity",
+        ),
+        CheckConstraint(
+            "status in ('active','suggested','rejected')", name="ck_standard_rules_status"
+        ),
+        CheckConstraint(
+            "origin in ('starter','custom','suggested')", name="ck_standard_rules_origin"
+        ),
+        CheckConstraint(
+            "(kind = 'executable' AND semgrep_yaml IS NOT NULL) "
+            "OR (kind = 'guidance' AND guidance IS NOT NULL)",
+            name="ck_standard_rules_kind_fields",
+        ),
+        Index(
+            "uq_standard_rules_org_key",
+            "organization_id",
+            "key",
+            unique=True,
+            postgresql_where=text("project_id IS NULL"),
+        ),
+        Index(
+            "uq_standard_rules_project_key",
+            "project_id",
+            "key",
+            unique=True,
+            postgresql_where=text("project_id IS NOT NULL"),
+        ),
+    )
+
+    # NULL project_id = organisation default.
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("projects.id"), nullable=True, index=True
+    )
+    key: Mapped[str] = mapped_column(String(64))
+    title: Mapped[str] = mapped_column(String(120))
+    kind: Mapped[str] = mapped_column(String(16))
+    ecosystem: Mapped[str] = mapped_column(String(16))
+    severity: Mapped[str] = mapped_column(String(16))
+    guidance: Mapped[str | None] = mapped_column(Text, nullable=True)
+    semgrep_yaml: Mapped[str | None] = mapped_column(Text, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    status: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    origin: Mapped[str] = mapped_column(String(16))
+    # Starter pack id the rule came from.
+    pack: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
 class Job(_Common, Base):
     __tablename__ = "jobs"
     __table_args__ = (
         CheckConstraint(
             "kind in ('poll_project','ingest_revision','analyze_revision','run_tools',"
-            "'review_revision','post_review')",
+            "'review_revision','post_review','suggest_standards')",
             name="ck_jobs_kind",
         ),
         CheckConstraint("status in ('queued','running','done','failed')", name="ck_jobs_status"),

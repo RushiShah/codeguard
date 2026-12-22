@@ -104,7 +104,8 @@ def _no_post_in_worker(monkeypatch):
 def _no_real_llm_provider(monkeypatch):
     """No test reaches a real LLM: the provider factory raises unless a test overrides it
     (``monkeypatch.setattr(app.review.ai.provider, "get_provider", ...)``). Production code
-    looks the factory up at call time, so patching the module attribute covers it."""
+    looks the factory up at call time, so patching the module attribute covers it: the
+    review job and the standards suggestion job (``app.standards.suggest``) alike."""
     from app.review.ai import provider
 
     def refuse(settings):

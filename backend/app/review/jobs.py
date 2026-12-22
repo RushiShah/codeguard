@@ -16,8 +16,9 @@ MAX_PAYLOAD_BYTES = 64 * 1024
 MAX_ERROR_CHARS = 2000
 DEDUPE_INDEX = "uq_jobs_active_kind_dedupe_key"
 # Kinds whose stale running jobs are failed ("interrupted") instead of re-claimed: their
-# side effects outside the database cannot be rolled back, so they never run twice unasked.
-NO_RECLAIM_KINDS = frozenset({"post_review"})
+# side effects outside the database cannot be rolled back, so they never run twice unasked
+# (a post to GitHub; a paid AI call whose usage row a lost lease would roll back).
+NO_RECLAIM_KINDS = frozenset({"post_review", "suggest_standards"})
 INTERRUPTED = "interrupted"
 
 

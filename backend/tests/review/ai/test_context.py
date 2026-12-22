@@ -797,7 +797,7 @@ def test_round_trip_line_numbers_and_evidence_validate(session, pr):
         return {
             "path": "app/io.py", "start_line": s, "end_line": e, "severity": "high",
             "confidence": "medium", "title": title, "description": "d",
-            "why": "w", "suggested_fix": None, "evidence": evidence,
+            "why": "w", "suggested_fix": None, "evidence": evidence, "standard": "",
         }
 
     data = {"summary": "s", "change_request": "c", "triage": [], "findings": [

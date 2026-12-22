@@ -451,7 +451,7 @@ def test_types_shapes():
         "status", "exit_code", "stdout", "duration_ms",
     ]
     assert [x.name for x in dataclasses.fields(ContainerSpec)] == [
-        "image", "args", "src_dir", "rules_dir", "mask_files", "env",
+        "image", "args", "src_dir", "rules_dir", "mask_files", "env", "standards_dir",
     ]
     assert ContainerSpec(image="i", args=[], src_dir=Path("."), rules_dir=None).mask_files == []
     assert ContainerSpec(image="i", args=[], src_dir=Path("."), rules_dir=None).env == {}

@@ -409,6 +409,19 @@ semgrep loads all of them. `tests/review/tools/test_rules.py` checks that the re
 ids are each present exactly once, that the pack stays small, and that no other rule files
 exist. Update its expectations when you add a rule.
 
+**Owner standards in semgrep (Plan 3B).** A project's active, enabled executable standard
+rules (organisation rules plus project overrides) run in the same semgrep container. For each
+run the canonical rule files are rebuilt from the stored rule bodies, written to a fresh
+directory under `STANDARDS_TMP_DIR` (default `standards-tmp`, relative to `backend/`; it must
+not be inside the snapshot store), mounted read-only at `/standards` and deleted afterwards.
+Findings get rule ids `standards.<key>`, the rule's title and severity. A stored rule that no
+longer validates is skipped (logged with counts). A rule semgrep cannot load (for example a
+pattern that is not valid code in its language) does not stop the scan: `tool_runs.error`
+says `N standards rule(s) failed to load`. If the directory cannot be written, semgrep runs
+without the standards and `tool_runs.error` says `standards rules not applied`. Set
+`STANDARDS_ENABLED=false` to turn the whole feature off. Live check:
+`CG_LIVE_TOOLS=1 .venv/Scripts/python -W error -m pytest -q tests/standards/test_live_standards.py`.
+
 **Known limits**
 
 - No ESLint, PHPStan or `dart analyze` yet: they need the project's dependencies installed
@@ -802,6 +815,175 @@ marker.
   (opt-in)** above).
 - `last_job.updated_at` is the job's `run_after` (when its latest attempt was or is due):
   jobs have no separate update timestamp.
+
+## Standards (Plan 3B)
+
+Plan 3B lets the owner write down coding standards that every pull request review applies.
+A standard is a **rule** with a `key`, a title, an ecosystem (`python`, `js_ts`, `php`,
+`dart`), a severity and one of two kinds. There is no editor UI yet (Plan 3C); everything
+below is the API. All endpoints need the bearer token.
+
+**The two kinds of rule**
+
+| Kind | What it is | What it produces |
+| --- | --- | --- |
+| `executable` | A restricted Semgrep rule that runs in the same Docker sandbox as the other tools. | A **tool-confirmed** finding (`source: tool_confirmed`, tool `semgrep`, rule id `standards.<key>`). Can lead to `request_changes`. |
+| `guidance` | Plain text the AI review is told to apply to the changed lines. | An **AI-suspected** finding (`source: ai_suspected`, rule id `standard:<key>`). Never blocks on its own. |
+
+**Starter packs (opt-in).** `GET /standards/packs` lists the packs (`python-core`,
+`js_ts-core`, `php-core`, `dart-core`). Nothing is enforced until you adopt a pack:
+`POST /standards/packs/{id}/adopt` copies its rules into your organisation's defaults and
+answers `{"created": n, "skipped": m}` (rules whose key already exists are skipped, so
+adopting twice is harmless). Starter rules use `medium`/`low` severities, so an adopted
+pack does not turn ordinary pull requests into `request_changes` by itself. After adoption
+the rules are yours: edit, disable or delete them.
+`GET /projects/{id}/standards/recommendations` suggests the packs that match the stack of the
+project's latest default-branch import snapshot (never a pull request snapshot) and are not
+adopted yet (deterministic; no model is called).
+
+**Organisation defaults and project overrides.** A rule created with no `project_id` is an
+organisation default and applies to every project. An override changes a default for one
+project by key (its `enabled` flag and/or `severity`):
+
+```bash
+H="Authorization: Bearer $TOKEN"; J='Content-Type: application/json'
+# Adopt a pack for the whole organisation.
+curl -s -X POST -H "$H" http://127.0.0.1:8000/standards/packs/python-core/adopt
+# In this project only: print statements are now blocking, mutable defaults are ignored.
+curl -s -X POST -H "$H" -H "$J" http://127.0.0.1:8000/projects/$PID/standards/override \
+  -d '{"key": "no-print-statements", "severity": "high"}'
+curl -s -X POST -H "$H" -H "$J" http://127.0.0.1:8000/projects/$PID/standards/override \
+  -d '{"key": "no-mutable-default-args", "enabled": false}'
+# What actually applies to this project (organisation rules with its overrides applied).
+curl -s -H "$H" "http://127.0.0.1:8000/standards?project_id=$PID&include=effective"
+```
+
+**An override is a copy, not a link.** The first override for a key copies the
+organisation rule (title, body, guidance, severity, enabled) into an active **project row**
+with the same key, then applies your change. From then on that project row shadows the
+organisation rule by key for this project: later edits, disables or deletes of the
+organisation rule do **not** reach a project that has its own row (delete the project row,
+`DELETE /standards/{id}`, to follow the organisation rule again). The same holds for
+project-level custom rules: `POST /standards` with a `project_id` creates an active project
+row, and if an organisation rule with that key exists, the project row shadows it (its own
+body included) for this project. Only pending (`suggested`) or `rejected` project rows never
+shadow. Other endpoints:
+`GET /standards` (organisation rules, or one project's own rules with `project_id`; filters
+`status` and `kind`), `PUT /standards/{id}` (replace the fields), `DELETE /standards/{id}`,
+and `PATCH /standards/{id}` for the quick toggles `{"enabled": bool}` and/or
+`{"severity": "..."}`.
+
+**Executable rules are a restricted Semgrep subset.** The rule body you write holds
+`languages` (`python`, `javascript`, `typescript`, `php`, `dart`) and exactly one of
+`pattern`, `patterns`, `pattern-either` or `pattern-regex`. Inside `patterns` and
+`pattern-either` only pattern-matching operators are allowed, with caps on size, nesting
+and regex shape. `id`, `message`, `severity` and `metadata` are added by CodeGuard; `fix`,
+`options`, `paths`, anchors, aliases and YAML tags are refused. *Why:* the rule runs inside
+the sandbox against untrusted repositories, and Semgrep rules can otherwise rewrite code
+(`fix`), change what is scanned or how (`options`, `paths`) or hide a pattern slow enough to
+stall the worker. So your text is never written through: it is parsed defensively, checked
+against the allow-list, and the file Semgrep reads is **rebuilt canonically** by CodeGuard
+(and checked again) for each run, written to a temporary directory, mounted read-only at
+`/standards`, then removed. A stored rule that no longer validates is skipped and counted
+in the log, never run.
+
+**Validate before saving.** `POST /standards/validate` takes the same fields as a rule
+(`kind`, `semgrep_yaml`, `guidance`, and optionally `key`, `title`, `ecosystem`,
+`severity`), saves nothing, and answers `{"ok": true, "canonical_yaml": "..."}`, the exact
+file that would run, or `422 {"detail": "...", "code": "..."}` with a fixed message. Error
+messages never repeat your input.
+
+```bash
+curl -s -X POST -H "$H" -H "$J" http://127.0.0.1:8000/standards/validate -d '{
+  "kind": "executable", "ecosystem": "python", "key": "no-eval", "title": "No eval",
+  "semgrep_yaml": "languages: [python]\npattern: eval(...)\n"}'
+```
+
+**Severity semantics.** Severities are `critical`, `high`, `medium`, `low`, `info`
+(`critical` is allowed as a rule severity: your choice). An executable rule's severity is
+stored on every finding it produces, so it feeds the recommendation like any other tool
+finding: a `critical` or `high` standards finding on a **changed line** gives
+`request_changes`; `medium` gives `review_carefully`. AI guidance findings are clamped to
+the rule's severity (never raised) and, as for all AI findings, never cause
+`request_changes` on their own. A project's severity override applies the next time the
+tools or the review run.
+
+**Which rules are effective (ecosystem filter).** The effective rules, executable and
+guidance alike, are filtered by ecosystem: only rules whose ecosystem is in the snapshot's
+detected stack apply (no stack detected: no filter; a stack with only unknown ecosystems,
+such as `go`, filters every rule out). The snapshot used: for a pull request review (the
+tools run and the AI review) the **head snapshot of the revision being reviewed**, so a
+newer snapshot of another pull request never changes it; for `include=effective` and the
+recommendations, the latest **default-branch import** snapshot (never a pull request head,
+which can carry unreviewed contributor content).
+
+**Guidance rules in the AI review.** Active guidance rules are added to the system prompt
+of the AI review, and the model must cite the rule `key` for each issue it reports against
+one. The prompt carries at most **20** guidance rules, the first 20 by `key` order (any
+further rules are not sent), and each rule's guidance text is flattened to one line and
+clipped to **500** characters. A finding naming a key that was not offered is dropped; if no guidance was offered,
+the model's `standard` value is cleared and the finding is kept as a plain AI finding.
+This happens only for projects in `full_ai` privacy mode (`tools_only` sends nothing) and
+only while `standards_enabled` is on.
+
+**Suggestions.**
+
+- *Recommendations* (above) are deterministic: pack ids chosen from the project's stack.
+- *AI drafts*: `POST /projects/{id}/standards/suggest` (202, opt-in) queues a
+  `suggest_standards` job that asks the model to draft **guidance** rules from the code.
+  It needs `full_ai`, a configured provider, `standards_enabled`, a ready snapshot and a
+  **default-branch import snapshot**: only that is sampled, never a pull request snapshot.
+  Otherwise it answers 409 with a fixed reason (`privacy mode`, `not enabled`,
+  `no snapshot`, `no source files`, `too many pending suggestions`,
+  `suggestion in progress`). Like every job, it needs a configured `GITHUB_TOKEN` (it does
+  not call GitHub): without one the endpoint still answers 202, and the job then fails with
+  `github token not configured`. *Privacy and cost:* one model call sends the file tree
+  (paths only) and up to **12** source files of the main ecosystem, redacted for secrets and
+  cut in size, with no repository name or ids; files with secret-like names (`.env`,
+  `secrets.*`, `wp-config*.php`, keys and certificates, ...) are never sampled or listed.
+  The call is recorded in `llm_usage` and counts against the monthly token cap
+  (`AI_MONTHLY_TOKEN_CAP`). The cap is checked when the job runs, not when it is queued:
+  once this month's usage has reached it, the job makes no model call, produces **no
+  drafts** and fails with `budget exceeded`. Any other unexpected job error is final too
+  (`internal error`, no retry), so a paid call is never repeated.
+  Drafts are always guidance-only (the AI never writes Semgrep), are stored as project
+  rules with `status: suggested`, **disabled**, and act on nothing until you accept them;
+  each carries a line of evidence from the code.
+  `POST /standards/{id}/accept` activates a draft (409 when its key is already active at
+  organisation level, so a draft cannot shadow an organisation rule);
+  `POST /standards/{id}/reject` keeps it as `rejected` so it is not suggested again.
+
+**Changed lines only.** Standards are enforced on the lines a pull request changes: a
+standards finding outside the diff is stored with `in_diff: false`, appears only with
+`?in_diff=all` and does not affect the recommendation. Reporting existing violations across
+the whole codebase ("legacy debt") arrives with the codebase scan (Plan 4).
+
+**Settings** (environment variables, same as the other `.env` keys):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `STANDARDS_ENABLED` | `true` | `false` runs no executable standards and sends no guidance or suggestion requests. |
+| `STANDARDS_TMP_DIR` | `standards-tmp` | Where per-run rule files are written (relative to `backend/`). It must not be inside the snapshot store, must not overlap the bundled rules directory (`RULES_DIR`: not the same directory, a parent or a child of it), and must not contain `,`, `"` or line breaks; otherwise standards are skipped for that run and the tool run records a note. |
+
+**Tests.** `tests/review/test_e2e_standards.py` runs the whole path with fakes (adopt,
+override, poll, tools, AI review). Real Semgrep over every starter rule is opt-in and needs
+Docker and the pinned image (nothing is pulled):
+
+```bash
+CG_LIVE_TOOLS=1 .venv/Scripts/python -W error -m pytest -q tests/standards/test_live_standards.py
+```
+
+**Known limits**
+
+- Executable rules exist only for Semgrep-supported languages (`python`, `javascript`,
+  `typescript`, `php`, `dart`); Dart was verified live against Semgrep 1.99.0. Other
+  ecosystems (ESLint, PHPStan and similar) can only use guidance rules.
+- No autofix: `fix` is refused and findings carry advice only.
+- Guidance rules cost input tokens on every review and are advisory; AI guidance quality is
+  not measured.
+- Rule sets cannot be shared between organisations.
+- Rule edits apply to the next review or tools run, not retroactively to stored findings.
+- No UI yet (Plan 3C); legacy-debt reporting needs Plan 4.
 
 ## Known limits
 

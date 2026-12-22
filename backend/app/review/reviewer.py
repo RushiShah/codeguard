@@ -8,7 +8,10 @@
    cap (``budget_exceeded``).
 3. The provider factory (resolved at call time, see ``provider.get_provider``), then the
    context; a context with nothing reviewable (no patch and no finding referenceable)
-   makes no call (``unavailable``/``empty_context``). One provider call, never retried
+   makes no call (``unavailable``/``empty_context``). Then, only when
+   ``settings.standards_enabled``, the project's effective guidance standards (sent in the
+   system prompt and checked by the validator; ``stats["standards_guidance_rules"]``). One
+   provider call, never retried
    here: an ``LLMError`` is recorded by its category only (``failed``, or ``unavailable``
    for ``LLMNotConfigured``); any other exception propagates (job retry) with nothing
    written.
@@ -50,17 +53,25 @@ from app.models import (
 from app.review.ai import context as ai_context
 from app.review.ai import provider as ai_provider
 from app.review.ai.context import ReviewContext, _Sanitizer
-from app.review.ai.prompt import OUTPUT_SCHEMA, build_system_prompt
+from app.review.ai.prompt import (
+    OUTPUT_SCHEMA,
+    GuidanceRule,
+    build_system_prompt,
+    select_standards,
+)
 from app.review.ai.types import LLMError, LLMNotConfigured, LLMProvider, LLMRequest
 from app.review.ai.validate import AiFinding, AiReview, ToolFindingKey, validate_ai_output
 from app.review.index.types import clean_text
 from app.review.tools.runner import expected_tool_names
 from app.review.verdict import FindingSummary, ToolRunSummary, compute_recommendation
+from app.standards import service as standards_service
+from app.standards.rules import SUGGESTION_EVIDENCE_SEPARATOR, validate_rule_fields
 
 log = logging.getLogger(__name__)
 
 AI_TOOL = "ai"
 AI_RULE = "ai:review"
+STANDARD_RULE_PREFIX = "standard:"
 AI_SOURCE = "ai_suspected"
 TOOL_SOURCE = "tool_confirmed"
 AI_TITLE_FALLBACK = "AI-suspected issue"
@@ -97,6 +108,12 @@ def _tokens_this_month(session: Session, now: datetime) -> int:
         .where(LlmUsage.created_at >= _month_start(now))
     )
     return int(total or 0)
+
+
+def tokens_this_month(session: Session, now: datetime) -> int:
+    """Input + output tokens recorded in ``llm_usage`` since the start of ``now``'s UTC
+    month: the figure the monthly token cap (``ai_monthly_token_cap``) is checked against."""
+    return _tokens_this_month(session, now)
 
 
 def _count(value: object) -> int:
@@ -184,6 +201,43 @@ def _dedupe(findings: list[AiFinding], raw_by_shown: dict[str, str]) -> tuple[li
     return kept, dropped
 
 
+def _guidance_rules(
+    session: Session,
+    project: Project,
+    settings: Settings,
+    snapshot_id: uuid.UUID | None = None,
+) -> tuple[GuidanceRule, ...]:
+    """The project's effective guidance standards as sent to the model, ecosystem-filtered
+    by ``snapshot_id`` (the PR head under review): none (and no query) when standards are
+    disabled; a stored row that no longer validates is skipped."""
+    if not settings.standards_enabled:
+        return ()
+    out: list[GuidanceRule] = []
+    skipped = 0
+    for row in standards_service.effective_rules(
+        session, project, kinds=("guidance",), snapshot_id=snapshot_id
+    ):
+        try:
+            rule = validate_rule_fields(
+                key=row.key, title=row.title, kind=row.kind, ecosystem=row.ecosystem,
+                severity=row.severity, guidance=row.guidance, semgrep_yaml=row.semgrep_yaml,
+            )
+        except ValueError:  # RuleError included
+            skipped += 1
+            continue
+        if rule.kind == "guidance" and rule.guidance:
+            text = rule.guidance
+            if row.origin == "suggested":
+                # The draft's evidence line is for the owner, not the review prompt.
+                head, sep, _ = text.rpartition(SUGGESTION_EVIDENCE_SEPARATOR)
+                if sep and head.strip():
+                    text = head.strip()
+            out.append(GuidanceRule(rule.key, rule.severity, text))
+    if skipped:
+        log.info("standards: guidance rules skipped=%d", skipped)
+    return select_standards(out)
+
+
 @dataclass
 class _Ai:
     status: str
@@ -234,8 +288,10 @@ def _run_ai(
     if not ctx.files and not ctx.finding_refs:
         return _Ai("unavailable", "empty_context", stats=stats, ctx=ctx)
 
+    guidance = _guidance_rules(session, project, settings, revision.snapshot_id)
+    stats["standards_guidance_rules"] = len(guidance)
     request = LLMRequest(
-        system=build_system_prompt(settings.ai_max_ai_findings),
+        system=build_system_prompt(settings.ai_max_ai_findings, guidance),
         user=ctx.text,
         schema=OUTPUT_SCHEMA,
         max_tokens=settings.ai_max_output_tokens,
@@ -286,7 +342,10 @@ def _run_ai(
     ]
 
     try:
-        review = validate_ai_output(resp.data, ctx, lookup, ranges, tool_keys, settings)
+        review = validate_ai_output(
+            resp.data, ctx, lookup, ranges, tool_keys, settings,
+            standards={g.key: g for g in guidance},
+        )
     except ValueError:
         return _Ai("failed", "bad_output", stats=stats, **base)
 
@@ -382,7 +441,7 @@ def review_revision(
                     organization_id=revision.organization_id,
                     revision_id=revision.id,
                     tool=AI_TOOL,
-                    rule_id=AI_RULE,
+                    rule_id=STANDARD_RULE_PREFIX + f.standard if f.standard else AI_RULE,
                     severity=f.severity,
                     confidence=f.confidence,
                     source=AI_SOURCE,
