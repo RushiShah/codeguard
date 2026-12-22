@@ -985,6 +985,56 @@ CG_LIVE_TOOLS=1 .venv/Scripts/python -W error -m pytest -q tests/standards/test_
 - Rule edits apply to the next review or tools run, not retroactively to stored findings.
 - No UI yet (Plan 3C); legacy-debt reporting needs Plan 4.
 
+## Whole-codebase scans (Plan 4)
+
+A scan reviews a whole snapshot (ZIP or GitHub project alike), not a pull request.
+
+**Flow.** `POST /projects/{id}/scans` (body `{"snapshot_id": uuid | null}`; null = the newest
+`ready` snapshot) returns 201 with the queued scan. A second create while a scan of the same
+snapshot is `queued`/`running` is 409, as is a project without a `ready` snapshot; a snapshot
+of another project is 404. The worker then runs `scan_tools` (gitleaks, semgrep, ruff on the
+snapshot, in the sandbox) and `scan_report` (hotspot ranking, then the bounded AI pass). Scan
+status goes `queued` -> `running` -> `ready` or `failed`; `ai_status` says what the AI did.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/projects/{id}/scans` | create and queue |
+| GET | `/projects/{id}/scans`, `/scans` | newest 100; `/scans` adds `project_name`, `snapshot_ref`, `findings_total`, `severity_counts` |
+| GET | `/scans/{id}` | status, `gaps`, `tool_runs`, `counts`, `likely_false_positive`, `hotspots`, AI summary |
+| GET | `/scans/{id}/top?limit=` | best findings first (default `SCAN_TOP_FINDINGS`, max 100) |
+| GET | `/scans/{id}/findings` | `severity`, `source`, `tool`, `q`, `include_false_positives`, `limit` (max 200), `offset`; returns `{items, total}` |
+| GET | `/scans/{id}/export.md` | Markdown report, `text/markdown; charset=utf-8`, `nosniff` |
+
+Everything is organisation-scoped: an unknown or foreign id is 404. Ordering is severity, then
+confidence, then tool-confirmed before AI-suspected, then hotspot rank, path and line.
+Counts are computed when read; findings the AI triaged as `likely_false_positive` are left
+out of counts, `top` and the default findings list (shown with `include_false_positives=true`,
+and reported as `likely_false_positive` in the detail). `q` is a case-insensitive path
+substring (at most 200 characters; `%`, `_` and `\` match literally).
+
+**Gaps.** `gaps` lists what the scan did not cover, each `{kind, count, detail, examples}`:
+`file_too_large`, `binary_skipped`, `tool_not_run`, `tool_partial`, `findings_capped`,
+`nothing_scannable`, `index_limit`, `ai_not_run`, `ai_partial`. A clean report with gaps is not
+a clean bill of health.
+
+**Privacy gate.** A `tools_only` project never reaches the AI provider (`ai_status:
+"skipped_privacy"`, gap `ai_not_run`); the tools still run. Secrets are redacted from code
+before any text is sent, and stored snippets carry the redaction marker, not the secret.
+
+**Settings.** `SCAN_MAX_FINDINGS_PER_TOOL` (2000), `SCAN_TOP_FINDINGS` (20),
+`SCAN_AI_MAX_FILES` (15), `SCAN_AI_MAX_FILE_CHARS` (12000), plus the AI settings above
+(`AI_PROVIDER`, `AI_MONTHLY_TOKEN_CAP`, ...).
+
+**Fixes are suggestions only.** `suggested_fix` is text; CodeGuard never changes your code.
+AI-written text (summary, AI findings, triage notes) is untrusted: the API returns it as plain
+text and the export labels it "AI-suggested, untrusted".
+
+**Markdown export.** Paths, titles, snippets and AI text are only ever placed inside fenced
+blocks whose fence is longer than any backtick run inside, so they cannot break the document;
+there are no tables, headings are fixed text, snippets are cut at 800 characters and at most
+500 findings are rendered (the rest are counted in an explicit "N more not shown" line). The
+filename comes from the scan id, never from user data.
+
 ## Known limits
 
 - **Unportable names.** A ZIP containing a name with `:`, a Windows-reserved name (`CON`,
