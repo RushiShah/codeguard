@@ -202,7 +202,7 @@ const endpoints = {
       snapshotId === undefined ? {} : { snapshot_id: id(snapshotId) },
     ),
   scans: () => request<ScanListItem[]>("GET", "/scans"),
-  projectScans: (projectId: string) => request<ScanListItem[]>("GET", `/projects/${id(projectId)}/scans`),
+  projectScans: (projectId: string) => request<Scan[]>("GET", `/projects/${id(projectId)}/scans`),
   scan: (scanId: string) => request<ScanDetail>("GET", `/scans/${id(scanId)}`),
   scanTop: (scanId: string, limit?: number) =>
     request<ScanFinding[]>("GET", `/scans/${id(scanId)}/top${qs([["limit", limit]])}`),

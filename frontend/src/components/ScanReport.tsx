@@ -30,7 +30,12 @@ function AiLine({ scan, final }: { scan: ScanDetail; final: boolean }) {
   const s = scan.ai_status;
   if (s === "pending") return final ? null : <p>AI review: pending</p>;
   if (s === "done") return <p>AI review: done{scan.ai_model ? ` · model ${scan.ai_model}` : ""}</p>;
-  const text = Object.hasOwn(AI_EXPLANATION, s) ? AI_EXPLANATION[s] : `AI review: ${s}`;
+  const text =
+    s === "unavailable" && scan.ai_error === "secret_scan_incomplete"
+      ? "The AI review was skipped because the secret scan did not complete"
+      : Object.hasOwn(AI_EXPLANATION, s)
+        ? AI_EXPLANATION[s]
+        : `AI review: ${s}`;
   return (
     <p>
       {text}

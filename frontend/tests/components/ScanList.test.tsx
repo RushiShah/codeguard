@@ -38,6 +38,12 @@ describe("ScanList", () => {
     expect(screen.getByText("3")).toBeInTheDocument();
   });
 
+  it("renders a row with an invalid id as plain text, no link", () => {
+    render(<ScanList items={[item({ id: "../x?y", project_name: "Bad row" })]} />);
+    expect(screen.getByText("Bad row")).toBeInTheDocument();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
   it("renders hostile project names as text", () => {
     const { container } = render(<ScanList items={[item({ project_name: "<img src=x onerror=alert(1)>" })]} />);
     expect(screen.getByText("<img src=x onerror=alert(1)>")).toBeInTheDocument();

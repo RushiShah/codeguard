@@ -76,6 +76,17 @@ describe("ScanReport", () => {
     expect(await screen.findByText(new RegExp(text))).toBeInTheDocument();
   });
 
+  it("explains an unavailable AI review caused by an incomplete secret scan", async () => {
+    m(api.scan).mockResolvedValue(
+      scan({ ai_status: "unavailable", ai_error: "secret_scan_incomplete", ai_model: null, ai_summary: null }),
+    );
+    render(<ScanReport scanId={S} />);
+    expect(
+      await screen.findByText("The AI review was skipped because the secret scan did not complete"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/provider was not available/)).not.toBeInTheDocument();
+  });
+
   it("shows ai_error text with a failed AI review, and no explanation when done", async () => {
     m(api.scan).mockResolvedValue(scan({ ai_status: "failed", ai_error: X }));
     const { container } = render(<ScanReport scanId={S} />);

@@ -140,7 +140,7 @@ describe("SnapshotPanel", () => {
     await screen.findByText("upload.zip");
     fireEvent.click(screen.getByRole("button", { name: "Scan this snapshot" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("A scan is already running");
-    expect(screen.getAllByRole("link", { name: /scans/i })[0]).toHaveAttribute("href", "/scans");
+    expect(screen.getByRole("link", { name: "View scans" })).toHaveAttribute("href", "/scans");
     expect(push).not.toHaveBeenCalled();
   });
 

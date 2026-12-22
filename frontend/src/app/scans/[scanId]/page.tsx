@@ -3,12 +3,12 @@
 import { useParams } from "next/navigation";
 import { ScanReport } from "@/components/ScanReport";
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { isUuid } from "@/lib/uuid";
 
 export default function ScanPage() {
   const params = useParams<{ scanId: string }>();
   const raw = params?.scanId;
-  if (typeof raw !== "string" || !UUID_RE.test(raw)) {
+  if (!isUuid(raw)) {
     return (
       <div>
         <h1>Scan</h1>

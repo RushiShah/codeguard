@@ -12,7 +12,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -22,6 +22,18 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const ROOT = path.resolve(__dirname, "..");
 const PROJECT_ID = "33333333-3333-4333-8333-333333333333";
 const SIZE = 12 * 1024 * 1024;
+
+/** True when something already accepts connections on 127.0.0.1:port. */
+function portInUse(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host: "127.0.0.1", port });
+    sock.once("connect", () => {
+      sock.destroy();
+      resolve(true);
+    });
+    sock.once("error", () => resolve(false));
+  });
+}
 
 function b64url(o: unknown): string {
   return Buffer.from(JSON.stringify(o)).toString("base64url");
@@ -41,6 +53,9 @@ describe.skipIf(!LIVE)(
     beforeAll(async () => {
       if (!existsSync(path.join(ROOT, ".next", "BUILD_ID"))) {
         throw new Error("No production build found: run `npm run build` in frontend/ first (.next/BUILD_ID is missing).");
+      }
+      if (await portInUse(PORT)) {
+        throw new Error(`Port ${PORT} on 127.0.0.1 is already in use: stop whatever listens there (this test starts its own next server) and retry.`);
       }
       backend = http.createServer((req, res) => {
         const hash = createHash("sha256");
@@ -98,11 +113,15 @@ describe.skipIf(!LIVE)(
     afterAll(async () => {
       if (child && child.pid !== undefined && child.exitCode === null) {
         const done = new Promise<void>((r) => child!.once("exit", () => r()));
+        let killed = false;
         if (process.platform === "win32") {
-          await new Promise<void>((r) => spawn("taskkill", ["/pid", String(child!.pid), "/T", "/F"]).once("exit", () => r()));
-        } else {
-          child.kill("SIGTERM");
+          killed = await new Promise<boolean>((r) => {
+            const k = spawn("taskkill", ["/pid", String(child!.pid), "/T", "/F"]);
+            k.once("error", () => r(false));
+            k.once("exit", (code) => r(code === 0));
+          });
         }
+        if (!killed) child.kill();
         await Promise.race([done, new Promise((r) => setTimeout(r, 10_000))]);
       }
       await new Promise<void>((r) => (backend ? backend.close(() => r()) : r()));

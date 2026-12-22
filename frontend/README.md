@@ -93,7 +93,10 @@ request keeps 15 s (a slow `GET /scans` is a 504 after 15 s). The backend's uplo
 rejects chunked bodies, so the proxy streams the body and forwards the inbound
 `content-length` when it is a plain digit string (never `transfer-encoding`).
 `next.config.ts` sets `experimental.middlewareClientMaxBodySize: "210mb"`, because Next's
-middleware otherwise buffers only 10 MB of a request body.
+middleware otherwise buffers only 10 MB of a request body. The consequence is that Next
+buffers up to 210 MB of any in-flight request body the middleware covers (including
+unauthenticated requests) before the Host check runs; that is acceptable for localhost
+personal use.
 
 **Markdown export.** `GET /api/backend/scans/<id>/export.md` returns `text/markdown` with
 `nosniff`; the page links to it with the `download` attribute.

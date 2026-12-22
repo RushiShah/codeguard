@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { Badge } from "./Badge";
 import { SEVERITIES } from "./Findings";
+import { isUuid } from "@/lib/uuid";
 import type { ScanListItem } from "@/lib/types";
 
 export function formatDate(value: string | null): string {
@@ -27,7 +28,11 @@ export function ScanList({ items }: { items: ScanListItem[] }) {
         {items.map((s) => (
           <tr key={s.id}>
             <td>
-              <Link href={`/scans/${s.id}`}>{s.project_name}</Link>
+              {isUuid(s.id) ? (
+                <Link href={`/scans/${s.id}`}>{s.project_name}</Link>
+              ) : (
+                s.project_name
+              )}
             </td>
             <td>{s.snapshot_ref}</td>
             <td>
