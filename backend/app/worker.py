@@ -383,7 +383,9 @@ def _handle_scan_tools(session, claim, store, make_api, fetcher, token, settings
     (it replaces the scan's rows), so a lost lease may re-claim it. Uses no GitHub API.
     run_scan_tools is looked up at call time (tests replace it)."""
     sid = _strict_uuid(claim.payload.get("scan_id"))
-    scan = session.get(Scan, sid, with_for_update=True)
+    # Like _handle_tools: the read transaction stays open with no row lock while the
+    # containers run; run_scan_tools locks the scan only for its final short write.
+    scan = session.get(Scan, sid)
     if scan is None:
         return None
     run_scan_tools(session, store, scan, settings)

@@ -10,11 +10,10 @@ from app.scan.tools_stage import enqueue_scan, run_scan_tools
 
 from .review.test_worker import NOW, SETTINGS, past, sf, store  # noqa: F401  (fixtures)
 from .review.tools.test_runner import FakeAdapter, f
-from .review.tools.test_runner import APP, ctx  # noqa: F401
 from .scan.test_tools_stage import make_scan
 
 
-def seed(sf, store, ctx_factory=None):
+def seed(sf, store):
     """A queued scan_tools job on a fresh scan (committed)."""
     from app.models import Organization, Project
 
@@ -123,3 +122,31 @@ def test_retryable_failure_leaves_scan_alone(sf, store, monkeypatch):
     assert job.status == "queued"
     with sf() as s:
         assert s.get(Scan, sid).status == "queued"
+
+
+def test_no_lock_and_no_uncommitted_write_while_containers_run(sf, store, monkeypatch):
+    monkeypatch.setitem(runner_mod.BUILTIN_ADAPTERS, "fake", FakeAdapter(findings=[f("app.py", 1)]))
+    sid = seed(sf, store)
+    seen = {}
+
+    def run(spec, settings):
+        with sf() as other:
+            # Would raise (LockNotAvailable) if the worker held a lock on the scan row.
+            row = other.execute(
+                sa.text("select status from scans where id = :i for update nowait"), {"i": sid}
+            ).one()
+            seen["status"] = row[0]
+            seen["findings"] = other.scalar(sa.select(sa.func.count(ScanFinding.id)))
+            other.rollback()
+        return ContainerResult("ok", 0, b"[]", 5)
+
+    def stage(session, store, scan, settings):
+        run_scan_tools(session, store, scan, Settings(tools_enabled=["fake"]), run=run)
+
+    monkeypatch.setattr(worker, "run_scan_tools", stage)
+    go(sf, store)
+    assert seen == {"status": "queued", "findings": 0}  # nothing written before the end
+    with sf() as s:
+        assert s.get(Scan, sid).status == "running"
+        assert s.scalar(sa.select(sa.func.count(ScanFinding.id))) == 1
+    assert len(jobs(sf, "scan_report")) == 1

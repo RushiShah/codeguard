@@ -42,10 +42,9 @@ def run_scan_tools(
         or snapshot.project_id != project.id
     ):
         return
-    scan.status = "running"
-    scan.started_at = datetime.now(timezone.utc)
-    session.flush()
-
+    # No row lock and no uncommitted write while the containers run (see worker
+    # JOB_LEASE_S): everything is loaded first, the scan is locked and written afterwards.
+    started_at = datetime.now(timezone.utc)
     files = [
         (path, int(size), bool(binary))
         for path, size, binary in session.execute(
@@ -60,6 +59,11 @@ def run_scan_tools(
         max_findings_per_tool=cap, run=run, clock=clock,
     )
 
+    session.refresh(scan, with_for_update=True)  # short lock: re-check, then write
+    if scan.status not in ("queued", "running"):
+        return
+    scan.status = "running"
+    scan.started_at = started_at
     session.execute(delete(ScanFinding).where(ScanFinding.scan_id == scan.id))
     session.execute(delete(ScanToolRun).where(ScanToolRun.scan_id == scan.id))
     for r in results:
