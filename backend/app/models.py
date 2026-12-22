@@ -267,6 +267,97 @@ class Review(_Common, Base):
     stats: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
+class Scan(_Common, Base):
+    __tablename__ = "scans"
+    __table_args__ = (
+        CheckConstraint("status in ('queued','running','ready','failed')", name="ck_scans_status"),
+        CheckConstraint(
+            "ai_status in ('pending','done','skipped_privacy','disabled','budget_exceeded',"
+            "'unavailable','failed')",
+            name="ck_scans_ai_status",
+        ),
+        Index("ix_scans_project_id_created_at", "project_id", "created_at"),
+    )
+
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"))
+    snapshot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("snapshots.id"))
+    status: Mapped[str] = mapped_column(String(16), default="queued", server_default="queued")
+    error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ai_status: Mapped[str] = mapped_column(String(24), default="pending", server_default="pending")
+    ai_error: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ai_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ai_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    gaps: Mapped[list] = mapped_column(JSON, default=list)
+    stats: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class ScanToolRun(_Common, Base):
+    __tablename__ = "scan_tool_runs"
+    __table_args__ = (
+        UniqueConstraint("scan_id", "tool", name="uq_scan_tool_runs_scan_id_tool"),
+        CheckConstraint(
+            "status in ('ok','unavailable','timeout','failed','output_too_large')",
+            name="ck_scan_tool_runs_status",
+        ),
+    )
+
+    scan_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("scans.id"), index=True)
+    tool: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16))
+    version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer)
+    findings_total: Mapped[int] = mapped_column(Integer)
+    findings_stored: Mapped[int] = mapped_column(Integer)
+    error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class ScanFinding(_Common, Base):
+    __tablename__ = "scan_findings"
+    __table_args__ = (
+        UniqueConstraint("scan_id", "fingerprint", name="uq_scan_findings_scan_id_fingerprint"),
+        CheckConstraint(
+            "severity in ('critical','high','medium','low','info')",
+            name="ck_scan_findings_severity",
+        ),
+        CheckConstraint(
+            "confidence in ('high','medium','low')", name="ck_scan_findings_confidence"
+        ),
+        CheckConstraint(
+            "source in ('tool_confirmed','ai_suspected')", name="ck_scan_findings_source"
+        ),
+        CheckConstraint(
+            "triage in ('confirmed','likely_false_positive','unsure')",
+            name="ck_scan_findings_triage",
+        ),
+        Index("ix_scan_findings_scan_id_severity", "scan_id", "severity"),
+    )
+
+    scan_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("scans.id"))
+    tool: Mapped[str] = mapped_column(String(32))
+    rule_id: Mapped[str] = mapped_column(String(255))
+    severity: Mapped[str] = mapped_column(String(16))
+    confidence: Mapped[str] = mapped_column(String(16))
+    source: Mapped[str] = mapped_column(
+        String(16), default="tool_confirmed", server_default="tool_confirmed"
+    )
+    title: Mapped[str] = mapped_column(String(512))
+    description: Mapped[str] = mapped_column(Text)
+    path: Mapped[str] = mapped_column(String(1024))
+    start_line: Mapped[int] = mapped_column(Integer)
+    end_line: Mapped[int] = mapped_column(Integer)
+    snippet: Mapped[str] = mapped_column(Text)
+    why: Mapped[str] = mapped_column(Text)
+    suggested_fix: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    triage: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    triage_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    hotspot_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
 class LlmUsage(_Common, Base):
     __tablename__ = "llm_usage"
     __table_args__ = (
@@ -277,6 +368,7 @@ class LlmUsage(_Common, Base):
     revision_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("pull_request_revisions.id"), nullable=True
     )
+    scan_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("scans.id"), nullable=True)
     provider: Mapped[str] = mapped_column(String(32))
     model: Mapped[str] = mapped_column(String(64))
     input_tokens: Mapped[int] = mapped_column(Integer)
@@ -393,7 +485,7 @@ class Job(_Common, Base):
     __table_args__ = (
         CheckConstraint(
             "kind in ('poll_project','ingest_revision','analyze_revision','run_tools',"
-            "'review_revision','post_review','suggest_standards')",
+            "'review_revision','post_review','suggest_standards','scan_tools','scan_report')",
             name="ck_jobs_kind",
         ),
         CheckConstraint("status in ('queued','running','done','failed')", name="ck_jobs_status"),
